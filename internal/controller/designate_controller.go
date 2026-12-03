@@ -1238,6 +1238,13 @@ func (r *DesignateReconciler) reconcileNormal(ctx context.Context, instance *des
 		Log.Error(err, "Failed to get multipool configuration")
 		return ctrl.Result{}, err
 	}
+	// The API defaults the BIND replica count even when a multipool deployment relies entirely on the ConfigMap.
+	if multipoolConfig == nil || len(instance.Spec.NSRecords) > 0 ||
+		len(instance.Spec.DesignateBackendbind9.Override.Services) > 0 {
+		Log.Info("The Designate CR fields spec.nsRecords, spec.designateBackendbind9.replicas, and " +
+			"spec.designateBackendbind9.override.services are planned for deprecation in RHOSO 19. " +
+			"Avoid using these fields in new configurations.")
+	}
 
 	// Validate pool removals - check if any removed pools have active zones
 	ctrlResult, err = r.validatePoolRemovals(ctx, instance, helper, multipoolConfig)
