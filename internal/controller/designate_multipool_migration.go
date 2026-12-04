@@ -33,12 +33,12 @@ import (
 
 // reconcileMultipoolConfigMap translates the legacy CRD-based pool
 // configuration into the equivalent multipool ConfigMap when it does not exist
-// yet. Existing ConfigMaps are user-managed and are never updated here.
+// yet, and returns the pool configuration to use for this reconciliation.
 func (r *DesignateReconciler) reconcileMultipoolConfigMap(
 	ctx context.Context,
 	instance *designatev1beta1.Designate,
 	helper *helper.Helper,
-) error {
+) (*designate.MultipoolConfig, error) {
 	Log := r.GetLogger(ctx)
 
 	configMapName := types.NamespacedName{
@@ -50,10 +50,10 @@ func (r *DesignateReconciler) reconcileMultipoolConfigMap(
 	err := helper.GetClient().Get(ctx, configMapName, existing)
 	if err == nil {
 		Log.Info(fmt.Sprintf("Multipool ConfigMap %s already exists, keeping it unchanged", configMapName.Name))
-		return nil
+		return designate.ParseMultipoolConfig(existing, instance.Spec.AZAwareMode)
 	}
 	if !k8s_errors.IsNotFound(err) {
-		return fmt.Errorf("failed to get multipool ConfigMap %s: %w", configMapName.Name, err)
+		return nil, fmt.Errorf("failed to get multipool ConfigMap %s: %w", configMapName.Name, err)
 	}
 
 	// If the deployment already reconciled with a multipool ConfigMap, that
@@ -61,31 +61,31 @@ func (r *DesignateReconciler) reconcileMultipoolConfigMap(
 	// deployed pools. Recreating it from the CR would silently replace the real
 	// pool set, so report the missing ConfigMap instead.
 	if previousPools := instance.Status.Hash[designate.MultipoolPoolsHashKey]; previousPools != "" {
-		return fmt.Errorf("%w: %s", designate.ErrMultipoolConfigMapMissing, configMapName.Name)
+		return nil, fmt.Errorf("%w: %s", designate.ErrMultipoolConfigMapMissing, configMapName.Name)
 	}
 
 	// Use the same effective NS record lookup as the rest of the reconciler:
 	// prefer the CR field and fall back to the legacy NS records ConfigMap.
 	nsRecords, err := r.getNSRecords(ctx, helper, instance, nil)
 	if err != nil {
-		return fmt.Errorf("failed to read NS records for multipool ConfigMap translation: %w", err)
+		return nil, fmt.Errorf("failed to read NS records for multipool ConfigMap translation: %w", err)
 	}
 	if len(nsRecords) == 0 {
 		// Without NS records there is no valid pool to translate. Keep the
 		// existing behavior and wait instead of blocking the whole deployment;
 		// the translation runs once records show up.
 		Log.Info("No NS records available yet, deferring multipool ConfigMap translation")
-		return nil
+		return nil, nil
 	}
 
 	replicas := instance.Spec.DesignateBackendbind9.Replicas
 	if replicas == nil {
-		return fmt.Errorf("cannot translate CRD-based pool configuration: %w", designate.ErrBindReplicasNotSet)
+		return nil, fmt.Errorf("cannot translate CRD-based pool configuration: %w", designate.ErrBindReplicasNotSet)
 	}
 
 	poolsData, err := designate.GenerateMultipoolConfigData(*replicas, nsRecords, instance.Spec.AZAwareMode)
 	if err != nil {
-		return fmt.Errorf("failed to translate CRD-based pool configuration to multipool ConfigMap: %w", err)
+		return nil, fmt.Errorf("failed to translate CRD-based pool configuration to multipool ConfigMap: %w", err)
 	}
 
 	configMap := &corev1.ConfigMap{
@@ -99,7 +99,7 @@ func (r *DesignateReconciler) reconcileMultipoolConfigMap(
 	}
 
 	if err := controllerutil.SetControllerReference(instance, configMap, helper.GetScheme()); err != nil {
-		return fmt.Errorf("failed to set owner reference on multipool ConfigMap %s: %w", configMapName.Name, err)
+		return nil, fmt.Errorf("failed to set owner reference on multipool ConfigMap %s: %w", configMapName.Name, err)
 	}
 
 	if err := helper.GetClient().Create(ctx, configMap); err != nil {
@@ -107,11 +107,15 @@ func (r *DesignateReconciler) reconcileMultipoolConfigMap(
 		// read. Never replace it in that case.
 		if k8s_errors.IsAlreadyExists(err) {
 			Log.Info(fmt.Sprintf("Multipool ConfigMap %s was created concurrently, keeping it unchanged", configMapName.Name))
-			return nil
+			// Read directly because the cache may not have seen the concurrent create.
+			if err := r.APIReader.Get(ctx, configMapName, existing); err != nil {
+				return nil, fmt.Errorf("failed to read concurrently created multipool ConfigMap %s: %w", configMapName.Name, err)
+			}
+			return designate.ParseMultipoolConfig(existing, instance.Spec.AZAwareMode)
 		}
-		return fmt.Errorf("failed to create multipool ConfigMap %s: %w", configMapName.Name, err)
+		return nil, fmt.Errorf("failed to create multipool ConfigMap %s: %w", configMapName.Name, err)
 	}
 
 	Log.Info(fmt.Sprintf("Created multipool ConfigMap %s from CRD-based pool configuration", configMapName.Name))
-	return nil
+	return designate.ParseMultipoolConfig(configMap, instance.Spec.AZAwareMode)
 }
