@@ -31,6 +31,10 @@ import (
 	"github.com/openstack-k8s-operators/lib-common/modules/common/helper"
 )
 
+const poolConfigDeprecationWarning = "The Designate CR fields spec.nsRecords, spec.designateBackendbind9.replicas, and " +
+	"spec.designateBackendbind9.override.services are planned for deprecation in RHOSO 19. " +
+	"Avoid using these fields in new configurations."
+
 // reconcileMultipoolConfigMap translates the legacy CRD-based pool
 // configuration into the equivalent multipool ConfigMap when it does not exist
 // yet, and returns the pool configuration to use for this reconciliation.
@@ -63,6 +67,7 @@ func (r *DesignateReconciler) reconcileMultipoolConfigMap(
 	if previousPools := instance.Status.Hash[designate.MultipoolPoolsHashKey]; previousPools != "" {
 		return nil, fmt.Errorf("%w: %s", designate.ErrMultipoolConfigMapMissing, configMapName.Name)
 	}
+	Log.Info(poolConfigDeprecationWarning)
 
 	// Use the same effective NS record lookup as the rest of the reconciler:
 	// prefer the CR field and fall back to the legacy NS records ConfigMap.
