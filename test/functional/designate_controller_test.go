@@ -28,6 +28,7 @@ import (
 	"github.com/google/uuid"
 	. "github.com/onsi/ginkgo/v2" //revive:disable:dot-imports
 	. "github.com/onsi/gomega"    //revive:disable:dot-imports
+	"github.com/onsi/gomega/gbytes"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -37,6 +38,7 @@ import (
 	k8s_errors "k8s.io/apimachinery/pkg/api/errors"
 
 	"github.com/openstack-k8s-operators/lib-common/modules/common/condition"
+	"github.com/openstack-k8s-operators/lib-common/modules/common/service"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
@@ -769,6 +771,50 @@ var _ = Describe("Designate controller", func() {
 			createAndSimulateMdns(designateMdnsName)
 			createAndSimulateNSRecordsConfigMap(designateNSRecordConfigMapName)
 			simulateCentralReadyCount(designateName, 1)
+		})
+
+		It("warns about planned deprecation of CR pool fields", func() {
+			logs := gbytes.NewBuffer()
+			GinkgoWriter.TeeTo(logs)
+			DeferCleanup(GinkgoWriter.ClearTeeWriters)
+			warning := regexp.QuoteMeta("spec.nsRecords, spec.designateBackendbind9.replicas, and "+
+				"spec.designateBackendbind9.override.services are planned for deprecation in RHOSO 19.") + ".*" + regexp.QuoteMeta(designateName.Name)
+
+			Eventually(func() error {
+				instance := GetDesignate(designateName)
+				replicas := *instance.Spec.DesignateBackendbind9.Replicas + 1
+				instance.Spec.DesignateBackendbind9.Replicas = &replicas
+				return k8sClient.Update(ctx, instance)
+			}, timeout, interval).Should(Succeed())
+			Eventually(logs, timeout, interval).Should(gbytes.Say(warning))
+
+			multipool := &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Name: designate.MultipoolConfigMapName, Namespace: namespace},
+				Data: map[string]string{designate.MultipoolConfigMapKey: `- name: default
+  bindReplicas: 1
+  nsRecords:
+    - hostname: ns-multipool.example.org.
+      priority: 1`},
+			}
+			Expect(k8sClient.Create(ctx, multipool)).To(Succeed())
+			DeferCleanup(k8sClient.Delete, ctx, multipool)
+			poolsName := types.NamespacedName{Name: designate.PoolsYamlConfigMap, Namespace: namespace}
+			Eventually(func(g Gomega) {
+				pools := &corev1.ConfigMap{}
+				g.Expect(k8sClient.Get(ctx, poolsName, pools)).To(Succeed())
+				g.Expect(pools.Data[designate.PoolsYamlContent]).To(ContainSubstring("ns-multipool.example.org."))
+			}, timeout, interval).Should(Succeed())
+			Expect(logs.Clear()).To(Succeed())
+			Consistently(logs, time.Second, interval).ShouldNot(gbytes.Say(warning))
+
+			Eventually(func() error {
+				instance := GetDesignate(designateName)
+				instance.Spec.DesignateBackendbind9.Override.Services = []service.OverrideSpec{{
+					Spec: &service.OverrideServiceSpec{Type: corev1.ServiceTypeClusterIP},
+				}}
+				return k8sClient.Update(ctx, instance)
+			}, timeout, interval).Should(Succeed())
+			Eventually(logs, timeout, interval).Should(gbytes.Say(warning))
 		})
 
 		It("publishes non-default TSIG identities outside AZ mode and watches key mapping updates", func() {
