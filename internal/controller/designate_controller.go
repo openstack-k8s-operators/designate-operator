@@ -445,7 +445,8 @@ func (r *DesignateReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	// Translate the legacy CRD-based pool configuration before any dependent
 	// resources are reconciled. This is a no-op when the multipool ConfigMap
 	// already exists.
-	if err := r.reconcileMultipoolConfigMap(ctx, instance, helper); err != nil {
+	multipoolConfig, err := r.reconcileMultipoolConfigMap(ctx, instance, helper)
+	if err != nil {
 		instance.Status.Conditions.Set(condition.FalseCondition(
 			condition.InputReadyCondition,
 			condition.ErrorReason,
@@ -456,7 +457,7 @@ func (r *DesignateReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	}
 
 	// Handle non-deleted clusters
-	return r.reconcileNormal(ctx, instance, helper)
+	return r.reconcileNormal(ctx, instance, helper, multipoolConfig)
 }
 
 // fields to index to reconcile when change
@@ -721,6 +722,7 @@ func (r *DesignateReconciler) reconcileInit(
 	ctx context.Context,
 	instance *designatev1beta1.Designate,
 	helper *helper.Helper,
+	multipoolConfig *designate.MultipoolConfig,
 	serviceLabels map[string]string,
 	serviceAnnotations map[string]string,
 	transportURLSecretName string,
@@ -748,7 +750,7 @@ func (r *DesignateReconciler) reconcileInit(
 	//
 	Log.Info("pre generateConfigMap ....")
 
-	err = r.generateServiceConfigMaps(ctx, helper, instance, &configMapVars, designateDb, transportURLSecretName, notificationsURLSecretName)
+	err = r.generateServiceConfigMaps(ctx, helper, instance, multipoolConfig, &configMapVars, designateDb, transportURLSecretName, notificationsURLSecretName)
 	if err != nil {
 		instance.Status.Conditions.Set(condition.FalseCondition(
 			condition.ServiceConfigReadyCondition,
@@ -921,7 +923,12 @@ func (r *DesignateReconciler) ensureDB(
 	// create service DB - end
 }
 
-func (r *DesignateReconciler) reconcileNormal(ctx context.Context, instance *designatev1beta1.Designate, helper *helper.Helper) (ctrl.Result, error) {
+func (r *DesignateReconciler) reconcileNormal(
+	ctx context.Context,
+	instance *designatev1beta1.Designate,
+	helper *helper.Helper,
+	multipoolConfig *designate.MultipoolConfig,
+) (ctrl.Result, error) {
 	Log := r.GetLogger(ctx)
 
 	Log.Info(fmt.Sprintf("Reconciling Service '%s'", instance.Name))
@@ -1066,7 +1073,7 @@ func (r *DesignateReconciler) reconcileNormal(ctx context.Context, instance *des
 	if notificationsTransportURL != nil {
 		notificationsURLSecretName = notificationsTransportURL.Status.SecretName
 	}
-	ctrlResult, err := r.reconcileInit(ctx, instance, helper, serviceLabels, serviceAnnotations, transportURL.Status.SecretName, notificationsURLSecretName)
+	ctrlResult, err := r.reconcileInit(ctx, instance, helper, multipoolConfig, serviceLabels, serviceAnnotations, transportURL.Status.SecretName, notificationsURLSecretName)
 	if err != nil {
 		return ctrlResult, err
 	} else if (ctrlResult != ctrl.Result{}) {
@@ -1246,13 +1253,6 @@ func (r *DesignateReconciler) reconcileNormal(ctx context.Context, instance *des
 				err.Error()))
 			return ctrl.Result{}, err
 		}
-	}
-
-	// Get multipool configuration once for use in bind IP allocation and pools.yaml generation
-	multipoolConfig, err := designate.GetMultipoolConfig(ctx, helper.GetClient(), instance.Namespace, instance.Spec.AZAwareMode)
-	if err != nil {
-		Log.Error(err, "Failed to get multipool configuration")
-		return ctrl.Result{}, err
 	}
 
 	// Validate pool removals - check if any removed pools have active zones
@@ -1977,6 +1977,7 @@ func (r *DesignateReconciler) generateServiceConfigMaps(
 	ctx context.Context,
 	h *helper.Helper,
 	instance *designatev1beta1.Designate,
+	multipoolConfig *designate.MultipoolConfig,
 	envVars *map[string]env.Setter,
 	designateDb *mariadbv1.Database,
 	transportURLSecretName string,
@@ -1993,12 +1994,6 @@ func (r *DesignateReconciler) generateServiceConfigMaps(
 	cmLabels := labels.GetLabels(instance, labels.GetGroupLabel(designate.ServiceName), map[string]string{})
 
 	var replicas int
-	multipoolConfig, err := designate.GetMultipoolConfig(ctx, h.GetClient(), instance.Namespace, instance.Spec.AZAwareMode)
-	if err != nil {
-		Log.Error(err, "Failed to get multipool configuration")
-		return err
-	}
-
 	if multipoolConfig != nil {
 		for _, pool := range multipoolConfig.Pools {
 			replicas += int(pool.BindReplicas)
@@ -2009,7 +2004,7 @@ func (r *DesignateReconciler) generateServiceConfigMaps(
 
 	// Get the secret first by providing the same name and namespace
 	secret := &corev1.Secret{}
-	err = h.GetClient().Get(ctx, types.NamespacedName{
+	err := h.GetClient().Get(ctx, types.NamespacedName{
 		Name:      designate.DesignateBindKeySecret,
 		Namespace: instance.Namespace,
 	}, secret)

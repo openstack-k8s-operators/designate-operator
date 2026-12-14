@@ -161,6 +161,11 @@ func GetMultipoolConfig(ctx context.Context, k8sClient client.Client, namespace 
 		return nil, err
 	}
 
+	return ParseMultipoolConfig(configMap, azAwareMode)
+}
+
+// ParseMultipoolConfig parses and validates a multipool ConfigMap.
+func ParseMultipoolConfig(configMap *corev1.ConfigMap, azAwareMode designatev1.DesignateAZMode) (*MultipoolConfig, error) {
 	poolsYaml, ok := configMap.Data[MultipoolConfigMapKey]
 	if !ok {
 		return nil, fmt.Errorf("%w: %s/%s", ErrMultipoolConfigKeyMissing, MultipoolConfigMapName, MultipoolConfigMapKey)

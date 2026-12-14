@@ -92,7 +92,7 @@ func getTranslatedPools(t *testing.T, r *DesignateReconciler) []designate.PoolCo
 func TestReconcileMultipoolConfigMapCreatesDefaultPool(t *testing.T) {
 	r, h, instance := multipoolMigrationTestHelper(t)
 
-	if err := r.reconcileMultipoolConfigMap(context.Background(), instance, h); err != nil {
+	if _, err := r.reconcileMultipoolConfigMap(context.Background(), instance, h); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
@@ -115,7 +115,7 @@ func TestReconcileMultipoolConfigMapKeepsExistingConfigMap(t *testing.T) {
 	}
 	r, h, instance := multipoolMigrationTestHelper(t, existing)
 
-	if err := r.reconcileMultipoolConfigMap(context.Background(), instance, h); err != nil {
+	if _, err := r.reconcileMultipoolConfigMap(context.Background(), instance, h); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
@@ -138,7 +138,7 @@ func TestReconcileMultipoolConfigMapUsesLegacyNSRecords(t *testing.T) {
 	r, h, instance := multipoolMigrationTestHelper(t, legacy)
 	instance.Spec.NSRecords = nil
 
-	if err := r.reconcileMultipoolConfigMap(context.Background(), instance, h); err != nil {
+	if _, err := r.reconcileMultipoolConfigMap(context.Background(), instance, h); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
@@ -152,7 +152,7 @@ func TestReconcileMultipoolConfigMapDefersWithoutNSRecords(t *testing.T) {
 	r, h, instance := multipoolMigrationTestHelper(t)
 	instance.Spec.NSRecords = nil
 
-	if err := r.reconcileMultipoolConfigMap(context.Background(), instance, h); err != nil {
+	if _, err := r.reconcileMultipoolConfigMap(context.Background(), instance, h); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
@@ -167,7 +167,7 @@ func TestReconcileMultipoolConfigMapStillTranslatesWithExternalBinds(t *testing.
 	r, h, instance := multipoolMigrationTestHelper(t)
 	instance.Spec.ExternalBindsSecret = "external-binds"
 
-	if err := r.reconcileMultipoolConfigMap(context.Background(), instance, h); err != nil {
+	if _, err := r.reconcileMultipoolConfigMap(context.Background(), instance, h); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
@@ -181,7 +181,7 @@ func TestReconcileMultipoolConfigMapReportsTranslationErrors(t *testing.T) {
 	r, h, instance := multipoolMigrationTestHelper(t)
 	instance.Spec.DesignateBackendbind9.Replicas = ptr.To(int32(0))
 
-	err := r.reconcileMultipoolConfigMap(context.Background(), instance, h)
+	_, err := r.reconcileMultipoolConfigMap(context.Background(), instance, h)
 	if err == nil || !strings.Contains(err.Error(), designate.ErrInvalidBindReplicas.Error()) {
 		t.Fatalf("expected invalid bind replicas error, got %v", err)
 	}
@@ -194,16 +194,32 @@ func TestReconcileMultipoolConfigMapReportsTranslationErrors(t *testing.T) {
 }
 
 func TestReconcileMultipoolConfigMapReportsDeletedConfigMapInMultipoolMode(t *testing.T) {
-	r, h, instance := multipoolMigrationTestHelper(t)
+	configMap := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: designate.MultipoolConfigMapName, Namespace: "test"},
+		Data:       map[string]string{designate.MultipoolConfigMapKey: "- name: default\n  bindReplicas: 7\n  nsRecords:\n    - hostname: existing.example.org.\n      priority: 1\n"},
+	}
+	r, h, instance := multipoolMigrationTestHelper(t, configMap)
 	instance.Status.Hash = map[string]string{designate.MultipoolPoolsHashKey: designate.DefaultPoolName}
+	ctx := context.Background()
 
-	err := r.reconcileMultipoolConfigMap(context.Background(), instance, h)
+	config, err := r.reconcileMultipoolConfigMap(ctx, instance, h)
+	if err != nil {
+		t.Fatalf("unexpected error loading the existing ConfigMap: %v", err)
+	}
+	if err := r.Delete(ctx, configMap); err != nil {
+		t.Fatal(err)
+	}
+	// The running reconcile still has the existing pool configuration.
+	if config == nil || len(config.Pools) != 1 || config.Pools[0].BindReplicas != 7 {
+		t.Fatalf("expected the existing pool configuration, got %+v", config)
+	}
+
+	_, err = r.reconcileMultipoolConfigMap(ctx, instance, h)
 	if err == nil || !strings.Contains(err.Error(), designate.ErrMultipoolConfigMapMissing.Error()) {
 		t.Fatalf("expected missing multipool ConfigMap error, got %v", err)
 	}
 
-	configMap := &corev1.ConfigMap{}
-	getErr := r.Get(context.Background(), types.NamespacedName{Name: designate.MultipoolConfigMapName, Namespace: "test"}, configMap)
+	getErr := r.Get(ctx, types.NamespacedName{Name: designate.MultipoolConfigMapName, Namespace: "test"}, &corev1.ConfigMap{})
 	if !k8s_errors.IsNotFound(getErr) {
 		t.Fatalf("expected multipool ConfigMap not to be recreated, got %v", getErr)
 	}
