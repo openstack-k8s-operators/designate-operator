@@ -21,8 +21,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
@@ -100,8 +102,11 @@ func (v *DesignateCustomValidator) ValidateCreate(_ context.Context, obj runtime
 	}
 	designatelog.Info("Validation for Designate upon creation", "name", designate.GetName())
 
-	// Call the ValidateCreate method on the Designate type
-	return designate.ValidateCreate()
+	warnings, err := designate.ValidateCreate()
+	if err != nil {
+		return warnings, err
+	}
+	return append(warnings, deprecatedPoolWarnings(&designatev1beta1.DesignateSpec{}, &designate.Spec)...), nil
 }
 
 // ValidateUpdate implements webhook.CustomValidator so a webhook will be registered for the type Designate.
@@ -112,8 +117,29 @@ func (v *DesignateCustomValidator) ValidateUpdate(_ context.Context, oldObj, new
 	}
 	designatelog.Info("Validation for Designate upon update", "name", designate.GetName())
 
-	// Call the ValidateUpdate method on the Designate type
-	return designate.ValidateUpdate(oldObj)
+	warnings, err := designate.ValidateUpdate(oldObj)
+	if err != nil {
+		return warnings, err
+	}
+	oldDesignate := oldObj.(*designatev1beta1.Designate)
+	return append(warnings, deprecatedPoolWarnings(&oldDesignate.Spec, &designate.Spec)...), nil
+}
+
+func deprecatedPoolWarnings(old, current *designatev1beta1.DesignateSpec) admission.Warnings {
+	var warnings admission.Warnings
+	warn := func(field, replacement string) {
+		warnings = append(warnings, fmt.Sprintf("%s is deprecated; %s in the designate-multipool-config ConfigMap", field, replacement))
+	}
+	if !reflect.DeepEqual(old.NSRecords, current.NSRecords) {
+		warn("spec.nsRecords", "configure nsRecords per pool")
+	}
+	if ptr.Deref(old.DesignateBackendbind9.Replicas, 1) != ptr.Deref(current.DesignateBackendbind9.Replicas, 1) {
+		warn("spec.designateBackendbind9.replicas", "configure bindReplicas per pool")
+	}
+	if !reflect.DeepEqual(old.DesignateBackendbind9.Override.Services, current.DesignateBackendbind9.Override.Services) {
+		warn("spec.designateBackendbind9.override.services", "once supported by your operator version, configure per-pool BIND Service overrides")
+	}
+	return warnings
 }
 
 // ValidateDelete implements webhook.CustomValidator so a webhook will be registered for the type Designate.
