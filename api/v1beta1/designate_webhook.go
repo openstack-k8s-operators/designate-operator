@@ -23,6 +23,7 @@ package v1beta1
 
 import (
 	"fmt"
+	"reflect"
 
 	topologyv1 "github.com/openstack-k8s-operators/infra-operator/apis/topology/v1beta1"
 	"github.com/openstack-k8s-operators/lib-common/modules/common/service"
@@ -31,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/validation/field"
+	"k8s.io/utils/ptr"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 )
@@ -132,7 +134,7 @@ func (spec *DesignateSpecBase) getDeprecatedFields(old *DesignateSpecBase) []com
 }
 
 // validateDeprecatedFieldsCreate validates deprecated fields during CREATE operations
-func (spec *DesignateSpecBase) validateDeprecatedFieldsCreate(basePath *field.Path) ([]string, field.ErrorList) {
+func (spec *DesignateSpecBase) validateDeprecatedFieldsCreate(bind *DesignateBackendbind9SpecBase, basePath *field.Path) ([]string, field.ErrorList) {
 	// Get deprecated fields list (without old values for CREATE)
 	deprecatedFieldsUpdate := spec.getDeprecatedFields(nil)
 
@@ -147,28 +149,46 @@ func (spec *DesignateSpecBase) validateDeprecatedFieldsCreate(basePath *field.Pa
 		}
 	}
 
-	return common_webhook.ValidateDeprecatedFieldsCreate(deprecatedFields, basePath), nil
+	warnings := common_webhook.ValidateDeprecatedFieldsCreate(deprecatedFields, basePath)
+	return append(warnings, deprecatedPoolWarnings(basePath, nil, spec.NSRecords, &DesignateBackendbind9SpecBase{}, bind)...), nil
 }
 
 // validateDeprecatedFieldsUpdate validates deprecated fields during UPDATE operations
-func (spec *DesignateSpecBase) validateDeprecatedFieldsUpdate(old DesignateSpecBase, basePath *field.Path) ([]string, field.ErrorList) {
+func (spec *DesignateSpecBase) validateDeprecatedFieldsUpdate(old DesignateSpecBase, oldBind, bind *DesignateBackendbind9SpecBase, basePath *field.Path) ([]string, field.ErrorList) {
 	// Get deprecated fields list with old values
 	deprecatedFields := spec.getDeprecatedFields(&old)
-	return common_webhook.ValidateDeprecatedFieldsUpdate(deprecatedFields, basePath)
+	warnings, errs := common_webhook.ValidateDeprecatedFieldsUpdate(deprecatedFields, basePath)
+	return append(warnings, deprecatedPoolWarnings(basePath, old.NSRecords, spec.NSRecords, oldBind, bind)...), errs
+}
+
+func deprecatedPoolWarnings(basePath *field.Path, oldNS, ns []DesignateNSRecord, oldBind, bind *DesignateBackendbind9SpecBase) []string {
+	var warnings []string
+	warn := func(path *field.Path, guidance string) {
+		warnings = append(warnings, fmt.Sprintf("%s is deprecated; %s in the designate-multipool-config ConfigMap", path, guidance))
+	}
+	if !reflect.DeepEqual(oldNS, ns) {
+		warn(basePath.Child("nsRecords"), "configure nsRecords per pool")
+	}
+	bindPath := basePath.Child("designateBackendbind9")
+	if replicas := ptr.Deref(bind.Replicas, 1); replicas != ptr.Deref(oldBind.Replicas, 1) {
+		guidance := "configure bindReplicas per pool"
+		if replicas == 0 {
+			guidance = "per-pool bindReplicas must be positive; there is no equivalent for zero replicas"
+		}
+		warn(bindPath.Child("replicas"), guidance)
+	}
+	if !reflect.DeepEqual(oldBind.Override.Services, bind.Override.Services) {
+		warn(bindPath.Child("override", "services"), "once supported by your operator version, configure per-pool BIND Service overrides")
+	}
+	return warnings
 }
 
 // ValidateCreate implements webhook.Validator so a webhook will be registered for the type
 func (r *Designate) ValidateCreate() (admission.Warnings, error) {
 	designatelog.Info("validate create", "name", r.Name)
 
-	var allErrs field.ErrorList
-	var allWarns admission.Warnings
 	basePath := field.NewPath("spec")
-
-	if warns, errs := r.Spec.ValidateCreate(basePath, r.Namespace); errs != nil {
-		allErrs = append(allErrs, errs...)
-		allWarns = append(allWarns, warns...)
-	}
+	allWarns, allErrs := r.Spec.ValidateCreate(basePath, r.Namespace)
 
 	if len(allErrs) != 0 {
 		return nil, apierrors.NewInvalid(
@@ -186,7 +206,7 @@ func (r *DesignateSpec) ValidateCreate(basePath *field.Path, namespace string) (
 	var allWarns []string
 
 	// Validate deprecated fields using shared helper
-	warns, errs := r.DesignateSpecBase.validateDeprecatedFieldsCreate(basePath)
+	warns, errs := r.DesignateSpecBase.validateDeprecatedFieldsCreate(&r.DesignateBackendbind9.DesignateBackendbind9SpecBase, basePath)
 	allWarns = append(allWarns, warns...)
 	allErrs = append(allErrs, errs...)
 
@@ -208,7 +228,7 @@ func (r *DesignateSpecCore) ValidateCreate(basePath *field.Path, namespace strin
 	var allWarns []string
 
 	// Validate deprecated fields using shared helper
-	warns, errs := r.DesignateSpecBase.validateDeprecatedFieldsCreate(basePath)
+	warns, errs := r.DesignateSpecBase.validateDeprecatedFieldsCreate(&r.DesignateBackendbind9.DesignateBackendbind9SpecBase, basePath)
 	allWarns = append(allWarns, warns...)
 	allErrs = append(allErrs, errs...)
 
@@ -234,14 +254,8 @@ func (r *Designate) ValidateUpdate(old runtime.Object) (admission.Warnings, erro
 		return nil, apierrors.NewInternalError(fmt.Errorf("unable to convert existing object"))
 	}
 
-	var allErrs field.ErrorList
-	var allWarns admission.Warnings
 	basePath := field.NewPath("spec")
-
-	if warns, errs := r.Spec.ValidateUpdate(oldDesignate.Spec, basePath, r.Namespace); errs != nil {
-		allErrs = append(allErrs, errs...)
-		allWarns = append(allWarns, warns...)
-	}
+	allWarns, allErrs := r.Spec.ValidateUpdate(oldDesignate.Spec, basePath, r.Namespace)
 
 	if len(allErrs) != 0 {
 		return nil, apierrors.NewInvalid(
@@ -259,7 +273,8 @@ func (r *DesignateSpec) ValidateUpdate(old DesignateSpec, basePath *field.Path, 
 	var allWarns []string
 
 	// Validate deprecated fields using shared helper
-	warns, errs := r.DesignateSpecBase.validateDeprecatedFieldsUpdate(old.DesignateSpecBase, basePath)
+	warns, errs := r.DesignateSpecBase.validateDeprecatedFieldsUpdate(old.DesignateSpecBase,
+		&old.DesignateBackendbind9.DesignateBackendbind9SpecBase, &r.DesignateBackendbind9.DesignateBackendbind9SpecBase, basePath)
 	allWarns = append(allWarns, warns...)
 	allErrs = append(allErrs, errs...)
 
@@ -280,7 +295,8 @@ func (r *DesignateSpecCore) ValidateUpdate(old DesignateSpecCore, basePath *fiel
 	var allWarns []string
 
 	// Validate deprecated fields using shared helper
-	warns, errs := r.DesignateSpecBase.validateDeprecatedFieldsUpdate(old.DesignateSpecBase, basePath)
+	warns, errs := r.DesignateSpecBase.validateDeprecatedFieldsUpdate(old.DesignateSpecBase,
+		&old.DesignateBackendbind9.DesignateBackendbind9SpecBase, &r.DesignateBackendbind9.DesignateBackendbind9SpecBase, basePath)
 	allWarns = append(allWarns, warns...)
 	allErrs = append(allErrs, errs...)
 
