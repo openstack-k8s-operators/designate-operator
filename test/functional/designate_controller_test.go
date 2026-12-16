@@ -50,6 +50,7 @@ import (
 	rabbitmqv1 "github.com/openstack-k8s-operators/infra-operator/apis/rabbitmq/v1beta1"
 	topologyv1 "github.com/openstack-k8s-operators/infra-operator/apis/topology/v1beta1"
 	. "github.com/openstack-k8s-operators/lib-common/modules/common/test/helpers"
+	"github.com/openstack-k8s-operators/lib-common/modules/users"
 	mariadbv1 "github.com/openstack-k8s-operators/mariadb-operator/api/v1beta1"
 )
 
@@ -502,6 +503,7 @@ var _ = Describe("Designate controller", func() {
 					Name:      fmt.Sprintf("%s-config-data", designateName.Name)})
 			Expect(configData).ShouldNot(BeNil())
 			conf := string(configData.Data["00-config.conf"])
+			Expect(conf).NotTo(ContainSubstring("root-helper"))
 
 			dbs := []struct {
 				Name            string
@@ -1147,7 +1149,7 @@ var _ = Describe("Designate controller", func() {
 			}, timeout, interval).Should(Succeed())
 		})
 
-		It("mounts external RNDC keys in worker deployment", func() {
+		It("mounts RNDC keys read-only for the unprivileged worker", func() {
 			workerDeploymentName := types.NamespacedName{
 				Namespace: namespace,
 				Name:      fmt.Sprintf("%s-worker", designateName.Name),
@@ -1156,6 +1158,13 @@ var _ = Describe("Designate controller", func() {
 			Eventually(func(g Gomega) {
 				deployment := &appsv1.Deployment{}
 				g.Expect(k8sClient.Get(ctx, workerDeploymentName, deployment)).Should(Succeed())
+				podSpec := deployment.Spec.Template.Spec
+				security := podSpec.Containers[0].SecurityContext
+				g.Expect(security.AllowPrivilegeEscalation).To(HaveValue(BeFalse()))
+				g.Expect(security.Capabilities.Drop).To(ContainElement(corev1.Capability("ALL")))
+				g.Expect(security.Capabilities.Add).To(BeEmpty())
+				g.Expect(security.RunAsGroup).To(HaveValue(Equal(users.DesignateGID)))
+				g.Expect(podSpec.SecurityContext.FSGroup).To(HaveValue(Equal(users.DesignateGID)))
 
 				var projectedVolume *corev1.Volume
 				for i := range deployment.Spec.Template.Spec.Volumes {
@@ -1165,6 +1174,7 @@ var _ = Describe("Designate controller", func() {
 					}
 				}
 				g.Expect(projectedVolume).ToNot(BeNil())
+				g.Expect(projectedVolume.Projected.DefaultMode).To(HaveValue(Equal(int32(0440))))
 
 				foundExternalRndc := false
 				for _, source := range projectedVolume.VolumeSource.Projected.Sources {
@@ -1185,6 +1195,7 @@ var _ = Describe("Designate controller", func() {
 				}
 				g.Expect(rndcMount).ToNot(BeNil())
 				g.Expect(rndcMount.MountPath).To(Equal(designate.RndcConfDir))
+				g.Expect(rndcMount.ReadOnly).To(BeTrue())
 			}, timeout, interval).Should(Succeed())
 		})
 	})
