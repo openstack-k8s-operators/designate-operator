@@ -20,12 +20,9 @@ package v1beta1
 import (
 	"context"
 	"errors"
-	"fmt"
 
-	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
-	"sigs.k8s.io/controller-runtime/pkg/webhook"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	designatev1beta1 "github.com/openstack-k8s-operators/designate-operator/api/v1beta1"
@@ -42,7 +39,7 @@ var designatelog = logf.Log.WithName("designate-resource")
 
 // SetupDesignateWebhookWithManager registers the webhook for Designate in the manager.
 func SetupDesignateWebhookWithManager(mgr ctrl.Manager) error {
-	return ctrl.NewWebhookManagedBy(mgr).For(&designatev1beta1.Designate{}).
+	return ctrl.NewWebhookManagedBy(mgr, &designatev1beta1.Designate{}).
 		WithValidator(&DesignateCustomValidator{}).
 		WithDefaulter(&DesignateCustomDefaulter{}).
 		Complete()
@@ -59,15 +56,10 @@ type DesignateCustomDefaulter struct {
 	// TODO(user): Add more fields as needed for defaulting
 }
 
-var _ webhook.CustomDefaulter = &DesignateCustomDefaulter{}
+var _ admission.Defaulter[*designatev1beta1.Designate] = &DesignateCustomDefaulter{}
 
 // Default implements webhook.CustomDefaulter so a webhook will be registered for the Kind Designate.
-func (d *DesignateCustomDefaulter) Default(_ context.Context, obj runtime.Object) error {
-	designate, ok := obj.(*designatev1beta1.Designate)
-
-	if !ok {
-		return fmt.Errorf("expected an Designate object but got %T: %w", obj, ErrInvalidObjectType)
-	}
+func (d *DesignateCustomDefaulter) Default(_ context.Context, designate *designatev1beta1.Designate) error {
 	designatelog.Info("Defaulting for Designate", "name", designate.GetName())
 
 	// Call the Default method on the Designate type
@@ -90,14 +82,10 @@ type DesignateCustomValidator struct {
 	// TODO(user): Add more fields as needed for validation
 }
 
-var _ webhook.CustomValidator = &DesignateCustomValidator{}
+var _ admission.Validator[*designatev1beta1.Designate] = &DesignateCustomValidator{}
 
 // ValidateCreate implements webhook.CustomValidator so a webhook will be registered for the type Designate.
-func (v *DesignateCustomValidator) ValidateCreate(_ context.Context, obj runtime.Object) (admission.Warnings, error) {
-	designate, ok := obj.(*designatev1beta1.Designate)
-	if !ok {
-		return nil, fmt.Errorf("expected a Designate object but got %T: %w", obj, ErrInvalidObjectType)
-	}
+func (v *DesignateCustomValidator) ValidateCreate(_ context.Context, designate *designatev1beta1.Designate) (admission.Warnings, error) {
 	designatelog.Info("Validation for Designate upon creation", "name", designate.GetName())
 
 	// Call the ValidateCreate method on the Designate type
@@ -105,11 +93,7 @@ func (v *DesignateCustomValidator) ValidateCreate(_ context.Context, obj runtime
 }
 
 // ValidateUpdate implements webhook.CustomValidator so a webhook will be registered for the type Designate.
-func (v *DesignateCustomValidator) ValidateUpdate(_ context.Context, oldObj, newObj runtime.Object) (admission.Warnings, error) {
-	designate, ok := newObj.(*designatev1beta1.Designate)
-	if !ok {
-		return nil, fmt.Errorf("expected a Designate object for the newObj but got %T: %w", newObj, ErrInvalidObjectType)
-	}
+func (v *DesignateCustomValidator) ValidateUpdate(_ context.Context, oldObj, designate *designatev1beta1.Designate) (admission.Warnings, error) {
 	designatelog.Info("Validation for Designate upon update", "name", designate.GetName())
 
 	// Call the ValidateUpdate method on the Designate type
@@ -117,11 +101,7 @@ func (v *DesignateCustomValidator) ValidateUpdate(_ context.Context, oldObj, new
 }
 
 // ValidateDelete implements webhook.CustomValidator so a webhook will be registered for the type Designate.
-func (v *DesignateCustomValidator) ValidateDelete(_ context.Context, obj runtime.Object) (admission.Warnings, error) {
-	designate, ok := obj.(*designatev1beta1.Designate)
-	if !ok {
-		return nil, fmt.Errorf("expected a Designate object but got %T: %w", obj, ErrInvalidObjectType)
-	}
+func (v *DesignateCustomValidator) ValidateDelete(_ context.Context, designate *designatev1beta1.Designate) (admission.Warnings, error) {
 	designatelog.Info("Validation for Designate upon deletion", "name", designate.GetName())
 
 	// Call the ValidateDelete method on the Designate type
