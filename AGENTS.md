@@ -75,6 +75,8 @@ After modifying Go code, always run: `make generate manifests fmt vet`.
 
 ## Code style guidelines
 
+- Use descriptive branch names, commits, and pull requests. Omit issue tracker
+  names, links, and identifiers from these and from user-facing updates.
 - Follow standard openstack-k8s-operators conventions and lib-common patterns.
 - Use `lib-common` modules for conditions, endpoints, TLS, storage, and other
   cross-cutting concerns rather than re-implementing them.

@@ -19,7 +19,6 @@ package controller
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -177,27 +176,9 @@ type DesignateReconciler struct {
 	APIReader client.Reader
 }
 
-// validatePoolRemovals checks if any pools have been removed from the multipool config
-// and validates that removed pools don't have active DNS zones before allowing the removal
-func (r *DesignateReconciler) validatePoolRemovals(
-	ctx context.Context,
-	instance *designatev1beta1.Designate,
-	helper *helper.Helper,
-	currentConfig *designate.MultipoolConfig,
-) (ctrl.Result, error) {
-	Log := r.GetLogger(ctx)
-
-	// Get the previous pool list from status.Hash
-	previousPoolsStr, exists := instance.Status.Hash[designate.MultipoolPoolsHashKey]
-	if !exists {
-		// First time seeing multipool config, no removals to validate
-		return ctrl.Result{}, nil
-	}
-
-	// Parse previous pool list (stored as comma-separated names)
-	var previousPools []string
-	if previousPoolsStr != "" {
-		previousPools = strings.Split(previousPoolsStr, ",")
+func removedPoolNames(previousPools string, currentConfig *designate.MultipoolConfig) []string {
+	if previousPools == "" {
+		return nil
 	}
 
 	// Find removed pools (in previous but not in current)
@@ -209,37 +190,30 @@ func (r *DesignateReconciler) validatePoolRemovals(
 	}
 
 	var removedPools []string
-	for _, pool := range previousPools {
+	for _, pool := range strings.Split(previousPools, ",") {
 		if !currentPoolSet[pool] {
 			removedPools = append(removedPools, pool)
 		}
 	}
 
+	return removedPools
+}
+
+// validatePoolRemovals checks that removed pools don't have active DNS zones.
+func (r *DesignateReconciler) validatePoolRemovals(
+	ctx context.Context,
+	instance *designatev1beta1.Designate,
+	helper *helper.Helper,
+	currentConfig *designate.MultipoolConfig,
+) (ctrl.Result, error) {
+	Log := r.GetLogger(ctx)
+	removedPools := removedPoolNames(instance.Status.Hash[designate.MultipoolPoolsHashKey], currentConfig)
 	if len(removedPools) == 0 {
 		// No pools removed, validation passed
 		return ctrl.Result{}, nil
 	}
 
 	Log.Info(fmt.Sprintf("Detected pool removal: %v - checking for active zones", removedPools))
-
-	// Get pool name -> UUID mapping
-	poolNameToID, err := designate.GetPoolNameToIDMap(ctx, helper, instance.Namespace, instance)
-	if err != nil {
-		if errors.Is(err, designate.ErrPoolListJobNotComplete) || errors.Is(err, designate.ErrPoolListJobFailed) {
-			Log.Info("Pool list job not ready, skipping pool removal validation (will retry in 30 seconds)")
-			// Don't set error condition, just requeue - waiting for job to complete or succeed on retry
-			// TODO oschwart: We might want to make it requeue with exponential backoff
-			return ctrl.Result{RequeueAfter: time.Second * 30}, nil
-		}
-		Log.Error(err, "Failed to get pool UUID mapping")
-		instance.Status.Conditions.Set(condition.FalseCondition(
-			condition.InputReadyCondition,
-			condition.ErrorReason,
-			condition.SeverityWarning,
-			condition.InputReadyErrorMessage,
-			fmt.Sprintf("Cannot validate pool removal: failed to get pool UUID mapping: %v", err)))
-		return ctrl.Result{RequeueAfter: time.Minute}, err
-	}
 
 	// Get OpenStack client for zone checking
 	osclient, err := designate.GetOpenstackClient(ctx, instance.Namespace, helper)
@@ -256,15 +230,9 @@ func (r *DesignateReconciler) validatePoolRemovals(
 	}
 
 	for _, poolName := range removedPools {
-		poolUUID, exists := poolNameToID[poolName]
-		if !exists {
-			Log.Info(fmt.Sprintf("Pool %s not found in Designate database, allowing removal", poolName))
-			continue
-		}
-
-		hasZones, err := designate.HasZonesInPool(ctx, osclient, poolUUID)
+		hasZones, err := designate.HasZonesInNamedPool(ctx, osclient, poolName)
 		if err != nil {
-			Log.Error(err, fmt.Sprintf("Failed to check zones for pool %s (UUID: %s)", poolName, poolUUID))
+			Log.Error(err, fmt.Sprintf("Failed to check zones for pool %s", poolName))
 			instance.Status.Conditions.Set(condition.FalseCondition(
 				condition.InputReadyCondition,
 				condition.ErrorReason,
@@ -725,6 +693,7 @@ func (r *DesignateReconciler) reconcileInit(
 	serviceAnnotations map[string]string,
 	transportURLSecretName string,
 	notificationsURLSecretName string,
+	multipoolConfig *designate.MultipoolConfig,
 ) (ctrl.Result, error) {
 	Log := r.GetLogger(ctx)
 
@@ -748,7 +717,7 @@ func (r *DesignateReconciler) reconcileInit(
 	//
 	Log.Info("pre generateConfigMap ....")
 
-	err = r.generateServiceConfigMaps(ctx, helper, instance, &configMapVars, designateDb, transportURLSecretName, notificationsURLSecretName)
+	err = r.generateServiceConfigMaps(ctx, helper, instance, &configMapVars, designateDb, transportURLSecretName, notificationsURLSecretName, multipoolConfig)
 	if err != nil {
 		instance.Status.Conditions.Set(condition.FalseCondition(
 			condition.ServiceConfigReadyCondition,
@@ -1050,6 +1019,17 @@ func (r *DesignateReconciler) reconcileNormal(ctx context.Context, instance *des
 	// end notifications transportURL
 
 	instance.Status.Conditions.MarkTrue(condition.InputReadyCondition, condition.InputReadyMessage)
+	multipoolConfig, err := designate.GetMultipoolConfig(ctx, helper.GetClient(), instance.Namespace, instance.Spec.AZAwareMode)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if multipoolConfig == nil && instance.Status.Hash[designate.MultipoolPoolsHashKey] != "" {
+		return ctrl.Result{RequeueAfter: time.Second}, nil
+	}
+	ctrlResult, err := r.validatePoolRemovals(ctx, instance, helper, multipoolConfig)
+	if err != nil || ctrlResult != (ctrl.Result{}) {
+		return ctrlResult, err
+	}
 
 	//
 	// TODO check when/if Init, Update, or Upgrade should/could be skipped
@@ -1066,7 +1046,7 @@ func (r *DesignateReconciler) reconcileNormal(ctx context.Context, instance *des
 	if notificationsTransportURL != nil {
 		notificationsURLSecretName = notificationsTransportURL.Status.SecretName
 	}
-	ctrlResult, err := r.reconcileInit(ctx, instance, helper, serviceLabels, serviceAnnotations, transportURL.Status.SecretName, notificationsURLSecretName)
+	ctrlResult, err = r.reconcileInit(ctx, instance, helper, serviceLabels, serviceAnnotations, transportURL.Status.SecretName, notificationsURLSecretName, multipoolConfig)
 	if err != nil {
 		return ctrlResult, err
 	} else if (ctrlResult != ctrl.Result{}) {
@@ -1246,19 +1226,6 @@ func (r *DesignateReconciler) reconcileNormal(ctx context.Context, instance *des
 				err.Error()))
 			return ctrl.Result{}, err
 		}
-	}
-
-	// Get multipool configuration once for use in bind IP allocation and pools.yaml generation
-	multipoolConfig, err := designate.GetMultipoolConfig(ctx, helper.GetClient(), instance.Namespace, instance.Spec.AZAwareMode)
-	if err != nil {
-		Log.Error(err, "Failed to get multipool configuration")
-		return ctrl.Result{}, err
-	}
-
-	// Validate pool removals - check if any removed pools have active zones
-	ctrlResult, err = r.validatePoolRemovals(ctx, instance, helper, multipoolConfig)
-	if err != nil || (ctrlResult != ctrl.Result{}) {
-		return ctrlResult, err
 	}
 
 	// Store current pool list in status hash for next reconciliation (only if changed)
@@ -1981,6 +1948,7 @@ func (r *DesignateReconciler) generateServiceConfigMaps(
 	designateDb *mariadbv1.Database,
 	transportURLSecretName string,
 	notificationsURLSecretName string,
+	multipoolConfig *designate.MultipoolConfig,
 ) error {
 	//
 	// create Configmap/Secret required for designate input
@@ -1993,12 +1961,6 @@ func (r *DesignateReconciler) generateServiceConfigMaps(
 	cmLabels := labels.GetLabels(instance, labels.GetGroupLabel(designate.ServiceName), map[string]string{})
 
 	var replicas int
-	multipoolConfig, err := designate.GetMultipoolConfig(ctx, h.GetClient(), instance.Namespace, instance.Spec.AZAwareMode)
-	if err != nil {
-		Log.Error(err, "Failed to get multipool configuration")
-		return err
-	}
-
 	if multipoolConfig != nil {
 		for _, pool := range multipoolConfig.Pools {
 			replicas += int(pool.BindReplicas)
@@ -2009,7 +1971,7 @@ func (r *DesignateReconciler) generateServiceConfigMaps(
 
 	// Get the secret first by providing the same name and namespace
 	secret := &corev1.Secret{}
-	err = h.GetClient().Get(ctx, types.NamespacedName{
+	err := h.GetClient().Get(ctx, types.NamespacedName{
 		Name:      designate.DesignateBindKeySecret,
 		Namespace: instance.Namespace,
 	}, secret)
