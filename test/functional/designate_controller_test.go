@@ -1027,9 +1027,9 @@ var _ = Describe("Designate controller", func() {
 			}, timeout, interval).Should(Succeed())
 		})
 
-		It("reports an error and does not recreate the multipool ConfigMap after it is deleted", func() {
+		It("restores the CR-derived default pool after the multipool ConfigMap is deleted", func() {
 			// The reconciler records the deployed pool list in status, which is
-			// how it knows the deployment is already running in multipool mode.
+			// how it knows which pools would be removed by the reset.
 			Eventually(func(g Gomega) {
 				instance := GetDesignate(designateName)
 				g.Expect(instance.Status.Hash[designate.MultipoolPoolsHashKey]).To(Equal(designate.DefaultPoolName))
@@ -1041,22 +1041,12 @@ var _ = Describe("Designate controller", func() {
 			}})).To(Succeed())
 
 			Eventually(func(g Gomega) {
-				conditions := DesignateConditionGetter(designateName)
-				g.Expect(conditions.IsFalse(condition.InputReadyCondition)).To(BeTrue())
-				inputCondition := conditions.Get(condition.InputReadyCondition)
-				g.Expect(inputCondition).NotTo(BeNil())
-				g.Expect(inputCondition.Message).To(ContainSubstring(designate.ErrMultipoolConfigMapMissing.Error()))
+				config, err := designate.GetMultipoolConfig(ctx, k8sClient, namespace, "")
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(config).NotTo(BeNil())
+				g.Expect(config.Pools).To(HaveLen(1))
+				g.Expect(config.Pools[0].Name).To(Equal(designate.DefaultPoolName))
 			}, timeout, interval).Should(Succeed())
-
-			// The CR only holds the legacy pool fields, so it must not be used to
-			// rebuild a default-only ConfigMap for a multipool deployment.
-			Consistently(func(g Gomega) {
-				err := k8sClient.Get(ctx, types.NamespacedName{
-					Name:      designate.MultipoolConfigMapName,
-					Namespace: namespace,
-				}, &corev1.ConfigMap{})
-				g.Expect(k8s_errors.IsNotFound(err)).To(BeTrue())
-			}, time.Second, interval).Should(Succeed())
 		})
 	})
 

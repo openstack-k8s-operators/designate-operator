@@ -56,14 +56,6 @@ func (r *DesignateReconciler) reconcileMultipoolConfigMap(
 		return fmt.Errorf("failed to get multipool ConfigMap %s: %w", configMapName.Name, err)
 	}
 
-	// If the deployment already reconciled with a multipool ConfigMap, that
-	// ConfigMap is the source of truth and the CR does not describe the
-	// deployed pools. Recreating it from the CR would silently replace the real
-	// pool set, so report the missing ConfigMap instead.
-	if previousPools := instance.Status.Hash[designate.MultipoolPoolsHashKey]; previousPools != "" {
-		return fmt.Errorf("%w: %s", designate.ErrMultipoolConfigMapMissing, configMapName.Name)
-	}
-
 	// Use the same effective NS record lookup as the rest of the reconciler:
 	// prefer the CR field and fall back to the legacy NS records ConfigMap.
 	nsRecords, err := r.getNSRecords(ctx, helper, instance, nil)
@@ -71,6 +63,9 @@ func (r *DesignateReconciler) reconcileMultipoolConfigMap(
 		return fmt.Errorf("failed to read NS records for multipool ConfigMap translation: %w", err)
 	}
 	if len(nsRecords) == 0 {
+		if instance.Status.Hash[designate.MultipoolPoolsHashKey] != "" {
+			return designate.ErrPoolMissingNSRecords
+		}
 		// Without NS records there is no valid pool to translate. Keep the
 		// existing behavior and wait instead of blocking the whole deployment;
 		// the translation runs once records show up.

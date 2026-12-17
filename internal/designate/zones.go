@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 
 	"github.com/gophercloud/gophercloud/v2"
 	"github.com/gophercloud/gophercloud/v2/openstack/dns/v2/zones"
@@ -46,7 +47,7 @@ func ListZonesInPool(
 	}
 
 	// List all zones (Gophercloud doesn't support pool_id filter)
-	listOpts := zones.ListOpts{}
+	listOpts := zones.ListOpts{AllProjects: true}
 
 	allPages, err := zones.List(dnsClient, listOpts).AllPages(ctx)
 	if err != nil {
@@ -82,6 +83,33 @@ func HasZonesInPool(
 	}
 
 	return len(zoneList) > 0, nil
+}
+
+// HasZonesInNamedPool checks the live pool registration before allowing removal.
+func HasZonesInNamedPool(ctx context.Context, osclient *openstack.OpenStack, name string) (bool, error) {
+	dns, err := GetDNSClient(osclient)
+	if err != nil {
+		return false, err
+	}
+	var result struct {
+		Pools []PoolInfo `json:"pools"`
+	}
+	if _, err := dns.Get(ctx, dns.ServiceURL("pools")+"?name="+url.QueryEscape(name), &result, nil); err != nil {
+		return false, err
+	}
+	if result.Pools == nil {
+		return false, fmt.Errorf("%w: missing pools list", ErrParsePoolOutput)
+	}
+	for _, pool := range result.Pools {
+		if pool.Name != name || pool.ID == "" {
+			return false, fmt.Errorf("%w: invalid registration for pool %q", ErrParsePoolOutput, name)
+		}
+		hasZones, err := HasZonesInPool(ctx, osclient, pool.ID)
+		if err != nil || hasZones {
+			return hasZones, err
+		}
+	}
+	return false, nil
 }
 
 // CountZonesInPool returns the number of zones in a specific pool

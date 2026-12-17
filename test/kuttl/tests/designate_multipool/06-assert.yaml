@@ -1,30 +1,26 @@
-# Once a deployment has reconciled in multipool mode a missing multipool
-# ConfigMap must be reported on InputReady, the ConfigMap must not be
-# re-created from the CR, and the deployed pools must not be torn down.
+apiVersion: designate.openstack.org/v1beta1
+kind: Designate
+metadata:
+  name: designate
+status:
+  hash:
+    multipool-pools: default
+  designateBackendbind9ReadyCount: 1
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: designate-backendbind9
+status:
+  readyReplicas: 1
+---
 apiVersion: kuttl.dev/v1beta1
 kind: TestAssert
 timeout: 120
 commands:
   - script: |
-      set -e
-      input_ready=$(oc get -n $NAMESPACE designate designate -o jsonpath='{range .status.conditions[?(@.type=="InputReady")]}{.status}{"|"}{.reason}{"|"}{.message}{end}')
-      echo "InputReady condition: $input_ready"
-      case "$input_ready" in
-          "False|Error|"*"multipool ConfigMap is missing"*) ;;
-          *)
-              echo "ERROR: expected InputReady=False/Error reporting the missing multipool ConfigMap"
-              exit 1
-              ;;
-      esac
-
-      if oc get configmap designate-multipool-config -n $NAMESPACE 2>/dev/null; then
-          echo "ERROR: the multipool ConfigMap must not be re-created from the CR"
-          exit 1
-      fi
-
-      if ! oc get statefulset designate-backendbind9 -n $NAMESPACE 2>/dev/null; then
-          echo "ERROR: the default pool StatefulSet should still exist"
-          exit 1
-      fi
-
-      echo "SUCCESS: missing multipool ConfigMap reported without changing the deployed pools"
+      set -eu
+      pools=$(oc get configmap designate-multipool-config -n "$NAMESPACE" -o jsonpath='{.data.pools}')
+      echo "$pools" | grep -Fq 'ns1.example.com.'
+      remaining=$(oc get statefulset/designate-backendbind9-pool1 service/designate-backendbind9-pool1-0 configmap/designate-bind-ip-map-pool1 secret/designate-backendbind9-pool1-tsig -n "$NAMESPACE" --ignore-not-found -o name)
+      test -z "$remaining"

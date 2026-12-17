@@ -17,6 +17,14 @@ instances are created respectively, and uses the OpenStack Identity Service
 implementations of the DNS name server, Designate has a pluggable backend that
 can be configured to manage many of them, most notably BIND9 and PowerDNS.
 
+## Resetting BIND9 Pools
+
+Deleting `designate-multipool-config` resets the desired BIND9 pools to the
+configuration in the `Designate` CR (using the legacy NS records ConfigMap if
+the CR has no NS records). If a pool omitted by the reset still hosts a zone,
+the operator reports `InputReady=False` and retains its BIND9 resources. Delete
+the zone or add the pool back to the ConfigMap to resume reconciliation.
+
 ## Getting Started
 You’ll need a Kubernetes cluster to run against. You can use [KIND](https://sigs.k8s.io/kind) to get a local cluster for testing, or run against a remote cluster.
 **Note:** Your controller will automatically use the current context in your kubeconfig file (i.e. whatever cluster `kubectl cluster-info` shows).

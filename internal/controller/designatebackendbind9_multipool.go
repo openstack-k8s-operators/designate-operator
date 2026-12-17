@@ -698,6 +698,16 @@ func (r *DesignateBackendbind9Reconciler) reconcileByPoolMode(
 		Log.Error(err, "Failed to get multipool configuration")
 		return ctrl.Result{}, err
 	}
+	if designate.GetOwningDesignateName(instance) != "" {
+		parent, err := r.getDesignateCR(ctx, helper, instance)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if pending := removedPoolNames(parent.Status.Hash[designate.MultipoolPoolsHashKey], multipoolConfig); len(pending) > 0 {
+			Log.Info("Waiting for Designate to validate pool removal", "pools", pending)
+			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+		}
+	}
 
 	if multipoolConfig != nil {
 		Log.Info(fmt.Sprintf("Multipool config found with %d pools, entering multipool mode", len(multipoolConfig.Pools)))

@@ -18,21 +18,29 @@ package controller
 
 import (
 	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/go-logr/logr"
 	"gopkg.in/yaml.v3"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	k8s_errors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	designatev1 "github.com/openstack-k8s-operators/designate-operator/api/v1beta1"
 	"github.com/openstack-k8s-operators/designate-operator/internal/designate"
+	keystonev1 "github.com/openstack-k8s-operators/keystone-operator/api/v1beta1"
+	"github.com/openstack-k8s-operators/lib-common/modules/common/condition"
 	"github.com/openstack-k8s-operators/lib-common/modules/common/helper"
 )
 
@@ -193,18 +201,104 @@ func TestReconcileMultipoolConfigMapReportsTranslationErrors(t *testing.T) {
 	}
 }
 
-func TestReconcileMultipoolConfigMapReportsDeletedConfigMapInMultipoolMode(t *testing.T) {
+func TestReconcileMultipoolConfigMapResetsDesiredPools(t *testing.T) {
 	r, h, instance := multipoolMigrationTestHelper(t)
-	instance.Status.Hash = map[string]string{designate.MultipoolPoolsHashKey: designate.DefaultPoolName}
+	instance.Status.Hash = map[string]string{designate.MultipoolPoolsHashKey: "default,pool1"}
 
-	err := r.reconcileMultipoolConfigMap(context.Background(), instance, h)
-	if err == nil || !strings.Contains(err.Error(), designate.ErrMultipoolConfigMapMissing.Error()) {
-		t.Fatalf("expected missing multipool ConfigMap error, got %v", err)
+	if err := r.reconcileMultipoolConfigMap(context.Background(), instance, h); err != nil {
+		t.Fatal(err)
 	}
+	config := &designate.MultipoolConfig{Pools: getTranslatedPools(t, r)}
+	removed := removedPoolNames(instance.Status.Hash[designate.MultipoolPoolsHashKey], config)
+	if len(removed) != 1 || removed[0] != "pool1" {
+		t.Fatalf("expected only pool1 to require validation, got %v", removed)
+	}
+}
 
-	configMap := &corev1.ConfigMap{}
-	getErr := r.Get(context.Background(), types.NamespacedName{Name: designate.MultipoolConfigMapName, Namespace: "test"}, configMap)
-	if !k8s_errors.IsNotFound(getErr) {
-		t.Fatalf("expected multipool ConfigMap not to be recreated, got %v", getErr)
+func TestPoolResetPreservesBackendForTenantZone(t *testing.T) {
+	ctx := context.Background()
+	backend, h, bind := tsigTestHelper(t, designatev1.AZModeDisabled)
+	parent, err := backend.getDesignateCR(ctx, h, bind)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent.Status.Hash = map[string]string{designate.MultipoolPoolsHashKey: "default,pool1"}
+	parent.Spec.DesignateBackendbind9.Replicas = ptr.To(int32(1))
+	parent.Spec.NSRecords = []designatev1.DesignateNSRecord{{Hostname: "ns.example.org.", Priority: 1}}
+	if err := backend.Update(ctx, parent); err != nil {
+		t.Fatal(err)
+	}
+	poolBackend := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: bind.Name + "-pool1", Namespace: bind.Namespace,
+		Labels: map[string]string{"service": "designate-backendbind9", "component": "designate-backendbind9"}},
+		Spec: appsv1.StatefulSetSpec{Replicas: ptr.To(int32(1))}}
+	if err := backend.Create(ctx, poolBackend); err != nil {
+		t.Fatal(err)
+	}
+	checkBackend := func() {
+		t.Helper()
+		result, err := backend.reconcileByPoolMode(ctx, bind, h, "", nil, nil, nil)
+		if err != nil || result.RequeueAfter == 0 {
+			t.Fatalf("expected backend to wait for validated removal, got %+v, %v", result, err)
+		}
+		if err := backend.Get(ctx, client.ObjectKeyFromObject(poolBackend), poolBackend); err != nil || *poolBackend.Spec.Replicas != 1 {
+			t.Fatalf("pool1 backend not preserved: %v", err)
+		}
+	}
+	checkBackend()
+	reconciler := &DesignateReconciler{Client: backend.Client, Scheme: backend.Scheme}
+	if err := reconciler.reconcileMultipoolConfigMap(ctx, parent, h); err != nil {
+		t.Fatal(err)
+	}
+	api := http.NewServeMux()
+	server := httptest.NewServer(api)
+	t.Cleanup(server.Close)
+	api.HandleFunc("POST /v3/auth/tokens", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Subject-Token", "test-token")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = fmt.Fprintf(w, `{"token":{"expires_at":"2099-01-01T00:00:00Z","catalog":[
+			{"type":"identity","endpoints":[{"interface":"internal","region":"RegionOne","url":%q}]},
+			{"type":"dns","endpoints":[{"interface":"internal","region":"RegionOne","url":%q}]}]}}`, server.URL+"/v3/", server.URL+"/v2/")
+	})
+	var poolResponse, zonePool atomic.Value
+	poolResponse.Store(`{"pools":[{"name":"pool1","id":"tenant-pool"}]}`)
+	zonePool.Store("tenant-pool")
+	api.HandleFunc("GET /v2/pools", func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Query().Get("name") != "pool1" {
+			t.Errorf("unexpected pool lookup: %s", req.URL.RawQuery)
+		}
+		_, _ = fmt.Fprint(w, poolResponse.Load())
+	})
+	api.HandleFunc("GET /v2/zones", func(w http.ResponseWriter, req *http.Request) {
+		if req.Header.Get("X-Auth-All-Projects") != "true" {
+			t.Error("pool removal must check other projects' zones")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"zones":[{"name":"tenant.example.","pool_id":%q,"project_id":"tenant"}]}`, zonePool.Load())
+	})
+	keystone := &keystonev1.KeystoneAPI{ObjectMeta: metav1.ObjectMeta{Name: "keystone", Namespace: bind.Namespace}}
+	keystone.Spec.AdminUser, keystone.Spec.AdminProject, keystone.Spec.Region = "admin", "admin", "RegionOne"
+	keystone.Spec.Secret, keystone.Spec.PasswordSelectors.Admin = "keystone-password", "AdminPassword"
+	keystone.Status.APIEndpoints = map[string]string{"internal": server.URL + "/v3/"}
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: keystone.Spec.Secret, Namespace: bind.Namespace}, Data: map[string][]byte{"AdminPassword": []byte("test-password")}}
+	for _, obj := range []client.Object{keystone, secret} {
+		if err := backend.Create(ctx, obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+	config := &designate.MultipoolConfig{Pools: getTranslatedPools(t, reconciler)}
+	result, err := reconciler.validatePoolRemovals(ctx, parent, h, config)
+	input := parent.Status.Conditions.Get(condition.InputReadyCondition)
+	if err != nil || result.RequeueAfter == 0 || input == nil || input.Status != corev1.ConditionFalse || !strings.Contains(input.Message, "pool has active DNS zones") {
+		t.Fatalf("expected in-use pool to block reset, got %+v, %+v, %v", input, result, err)
+	}
+	checkBackend()
+	zonePool.Store("default-pool")
+	if result, err := reconciler.validatePoolRemovals(ctx, parent, h, config); err != nil || !result.IsZero() {
+		t.Fatalf("zone in retained default pool should not block reset, got %+v, %v", result, err)
+	}
+	poolResponse.Store(`{}`)
+	if _, err := reconciler.validatePoolRemovals(ctx, parent, h, config); err == nil {
+		t.Fatal("incomplete pool lookup should block reset")
 	}
 }

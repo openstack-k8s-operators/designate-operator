@@ -49,9 +49,6 @@ var (
 	ErrDefaultPoolMissing = errors.New("default pool must be present in multipool configuration")
 	// ErrMultipoolConfigKeyMissing is returned when multipool ConfigMap doesn't have pools key
 	ErrMultipoolConfigKeyMissing = errors.New("multipool ConfigMap missing pools key")
-	// ErrMultipoolConfigMapMissing is returned when a deployment already running
-	// in multipool mode loses its multipool ConfigMap
-	ErrMultipoolConfigMapMissing = errors.New("multipool ConfigMap is missing but the deployment is already in multipool mode")
 	// ErrPoolMissingNSRecords is returned when a pool doesn't define NS records in multipool mode
 	ErrPoolMissingNSRecords = errors.New("pool missing NS records in multipool mode")
 	// ErrPoolMissingView is returned when AZ mode is enabled and a pool doesn't have a view
