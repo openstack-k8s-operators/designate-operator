@@ -17,16 +17,26 @@ limitations under the License.
 package functional_test
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"strings"
 
 	. "github.com/onsi/ginkgo/v2" //revive:disable:dot-imports
 	. "github.com/onsi/gomega"    //revive:disable:dot-imports
 
+	designatev1 "github.com/openstack-k8s-operators/designate-operator/api/v1beta1"
+	"github.com/openstack-k8s-operators/lib-common/modules/common/service"
+	corev1 "k8s.io/api/core/v1"
 	k8s_errors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation/field"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/util/retry"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
@@ -95,6 +105,126 @@ func setDesignateServicePortName(obj *unstructured.Unstructured, endpoint, portN
 }
 
 var _ = Describe("Designate webhook", func() {
+	Context("deprecated BIND9 pool fields", func() {
+		var warnings bytes.Buffer
+		var warningClient client.Client
+		var obj *unstructured.Unstructured
+
+		BeforeEach(func() {
+			warnings.Reset()
+			config := rest.CopyConfig(cfg)
+			config.WarningHandler = rest.NewWarningWriter(&warnings, rest.WarningWriterOptions{})
+			var err error
+			warningClient, err = client.New(config, client.Options{})
+			Expect(err).NotTo(HaveOccurred())
+			obj = &unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": "designate.openstack.org/v1beta1", "kind": "Designate",
+				"metadata": map[string]any{"generateName": "pool-warning-", "namespace": namespace},
+				"spec": map[string]any{
+					"databaseInstance": "test-db", "secret": SecretName,
+					"designateBackendbind9": map[string]any{"storageRequest": "1Gi"},
+				},
+			}}
+		})
+
+		It("admits a create without deprecated fields silently", func() {
+			Expect(warningClient.Create(ctx, obj, client.DryRunAll)).To(Succeed())
+			Expect(warnings.String()).To(BeEmpty())
+		})
+
+		It("does not warn for an explicit replica count equal to the CRD default on create", func() {
+			Expect(unstructured.SetNestedField(obj.Object, int64(1), "spec", "designateBackendbind9", "replicas")).To(Succeed())
+			Expect(warningClient.Create(ctx, obj, client.DryRunAll)).To(Succeed())
+			Expect(warnings.String()).To(BeEmpty())
+		})
+
+		It("returns all warnings with or without the multipool ConfigMap", func() {
+			Expect(unstructured.SetNestedField(obj.Object, []any{}, "spec", "nsRecords")).To(Succeed())
+			Expect(unstructured.SetNestedField(obj.Object, int64(0), "spec", "designateBackendbind9", "replicas")).To(Succeed())
+			Expect(unstructured.SetNestedField(obj.Object, []any{}, "spec", "designateBackendbind9", "override", "services")).To(Succeed())
+			Expect(warningClient.Create(ctx, obj.DeepCopy(), client.DryRunAll)).To(Succeed())
+			withoutConfigMap := warnings.String()
+			Expect(strings.Count(withoutConfigMap, "Warning:")).To(Equal(3))
+			Expect(withoutConfigMap).To(ContainSubstring("bindReplicas must be positive; there is no equivalent for zero replicas"))
+
+			cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "designate-multipool-config", Namespace: namespace}}
+			Expect(k8sClient.Create(ctx, cm)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, cm) })
+			warnings.Reset()
+			Expect(warningClient.Create(ctx, obj, client.DryRunAll)).To(Succeed())
+			Expect(warnings.String()).To(Equal(withoutConfigMap))
+		})
+
+		It("reports deprecated fields at the control plane template path", func() {
+			path := field.NewPath("spec", "designate", "template")
+			template := designatev1.DesignateSpecCore{}
+			template.NSRecords = []designatev1.DesignateNSRecord{{Hostname: "ns1.example.org."}}
+			template.DesignateBackendbind9.Replicas = ptr.To[int32](2)
+			template.DesignateBackendbind9.Override.Services = []service.OverrideSpec{{}}
+			created, errs := template.ValidateCreate(path, namespace)
+			Expect(errs).To(BeEmpty())
+			Expect(created).To(ConsistOf(
+				HavePrefix("spec.designate.template.nsRecords is deprecated"),
+				HavePrefix("spec.designate.template.designateBackendbind9.replicas is deprecated"),
+				HavePrefix("spec.designate.template.designateBackendbind9.override.services is deprecated"),
+			))
+			old := template.DeepCopy()
+			updated, errs := template.ValidateUpdate(*old, path, namespace)
+			Expect(errs).To(BeEmpty())
+			Expect(updated).To(BeEmpty())
+			template.DesignateBackendbind9.Replicas = ptr.To[int32](0)
+			updated, errs = template.ValidateUpdate(*old, path, namespace)
+			Expect(errs).To(BeEmpty())
+			Expect(updated).To(ConsistOf(HavePrefix("spec.designate.template.designateBackendbind9.replicas is deprecated; per-pool bindReplicas must be positive")))
+		})
+
+		DescribeTable("warns only when the field is set or changed", func(path, replacement string, initial, changed any) {
+			fields := strings.Split(path, ".")
+			expectWarning := func() {
+				Expect(warnings.String()).To(ContainSubstring(path))
+				Expect(warnings.String()).To(ContainSubstring(replacement))
+				Expect(warnings.String()).To(ContainSubstring("designate-multipool-config"))
+				Expect(strings.Count(warnings.String(), "Warning:")).To(Equal(1))
+			}
+			Expect(unstructured.SetNestedField(obj.Object, initial, fields...)).To(Succeed())
+			Expect(warningClient.Create(ctx, obj)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, obj) })
+			expectWarning()
+
+			update := func(mutate func(*unstructured.Unstructured)) {
+				Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
+					current := &unstructured.Unstructured{}
+					current.SetGroupVersionKind(obj.GroupVersionKind())
+					if err := warningClient.Get(ctx, client.ObjectKeyFromObject(obj), current); err != nil {
+						return err
+					}
+					mutate(current)
+					warnings.Reset()
+					return warningClient.Update(ctx, current, client.DryRunAll)
+				})).To(Succeed())
+			}
+			update(func(*unstructured.Unstructured) {})
+			Expect(warnings.String()).To(BeEmpty())
+			update(func(current *unstructured.Unstructured) {
+				Expect(unstructured.SetNestedField(current.Object, true, "spec", "preserveJobs")).To(Succeed())
+			})
+			Expect(warnings.String()).To(BeEmpty())
+			update(func(current *unstructured.Unstructured) {
+				Expect(unstructured.SetNestedField(current.Object, changed, fields...)).To(Succeed())
+			})
+			expectWarning()
+			update(func(current *unstructured.Unstructured) { unstructured.RemoveNestedField(current.Object, fields...) })
+			expectWarning()
+		},
+			Entry("NS records", "spec.nsRecords", "nsRecords per pool",
+				[]any{map[string]any{"hostname": "ns1.example.org.", "priority": int64(1)}},
+				[]any{map[string]any{"hostname": "ns2.example.org.", "priority": int64(1)}}),
+			Entry("replicas", "spec.designateBackendbind9.replicas", "bindReplicas", int64(2), int64(1)),
+			Entry("Service overrides", "spec.designateBackendbind9.override.services", "BIND Service overrides",
+				[]any{map[string]any{}}, []any{map[string]any{}, map[string]any{}}),
+		)
+	})
+
 	It("validates public and internal Service port names on create and update", func() {
 		valid := designateWithServicePortNames("designate-port-name-valid", map[string]string{
 			"public":   "public",

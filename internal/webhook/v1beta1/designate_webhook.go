@@ -100,7 +100,6 @@ func (v *DesignateCustomValidator) ValidateCreate(_ context.Context, obj runtime
 	}
 	designatelog.Info("Validation for Designate upon creation", "name", designate.GetName())
 
-	// Call the ValidateCreate method on the Designate type
 	return designate.ValidateCreate()
 }
 
@@ -112,7 +111,6 @@ func (v *DesignateCustomValidator) ValidateUpdate(_ context.Context, oldObj, new
 	}
 	designatelog.Info("Validation for Designate upon update", "name", designate.GetName())
 
-	// Call the ValidateUpdate method on the Designate type
 	return designate.ValidateUpdate(oldObj)
 }
 
