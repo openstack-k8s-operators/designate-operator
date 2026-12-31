@@ -17,6 +17,55 @@ instances are created respectively, and uses the OpenStack Identity Service
 implementations of the DNS name server, Designate has a pluggable backend that
 can be configured to manage many of them, most notably BIND9 and PowerDNS.
 
+## BIND9 Service overrides
+
+For the standard MetalLB deployment, set `loadBalancerIPs` in each pool in
+`designate-multipool-config`. Each IPv4 or IPv6 address creates a `LoadBalancer`
+Service with `designateext` as both the MetalLB address pool and shared IP key.
+The addresses must come from the `designateext` MetalLB pool.
+
+For custom annotations, labels, or Service settings, use `services` instead.
+Each entry accepts the same `metadata` and `spec` fields as an entry in
+`spec.designateBackendbind9.override.services`. Use `{}` to skip a replica.
+The two formats can coexist in the same ConfigMap, but not in the same pool.
+The operator checks for conflicting formats and invalid IP addresses during
+reconciliation, not when Kubernetes accepts the ConfigMap.
+
+Both lists start at replica zero **in each pool**. Missing entries and pools
+without either field use the default ClusterIP Service settings. Entries
+beyond `bindReplicas` are ignored until those replicas exist.
+
+```yaml
+data:
+  pools: |
+    - name: default
+      bindReplicas: 2
+      loadBalancerIPs:
+        - 172.50.0.80
+        - 172.50.0.81
+      nsRecords:
+        - hostname: ns1.example.org.
+          priority: 1
+    - name: east
+      bindReplicas: 2
+      nsRecords:
+        - hostname: ns2.example.org.
+          priority: 1
+      services:
+        - {}
+        - metadata:
+            annotations:
+              metallb.io/address-pool: public
+          spec:
+            type: LoadBalancer
+            externalTrafficPolicy: Local
+```
+
+When the operator creates the ConfigMap from the Designate CR, it copies the
+CR's Service overrides into the `default` pool. It does not merge CR overrides
+into an existing ConfigMap. If you already manage the ConfigMap, move any CR
+overrides into the appropriate pools before upgrading.
+
 ## Getting Started
 You’ll need a Kubernetes cluster to run against. You can use [KIND](https://sigs.k8s.io/kind) to get a local cluster for testing, or run against a remote cluster.
 **Note:** Your controller will automatically use the current context in your kubeconfig file (i.e. whatever cluster `kubectl cluster-info` shows).

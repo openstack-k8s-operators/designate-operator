@@ -11,6 +11,9 @@ data:
       attributes:
         availability_zone: "az1"
       bindReplicas: 2
+      loadBalancerIPs:
+        - 172.50.0.80
+        - 172.50.0.81
       nsRecords:
         - hostname: ns1.example.org.
           priority: 1

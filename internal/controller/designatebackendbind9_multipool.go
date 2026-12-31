@@ -27,12 +27,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	k8s_errors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -76,6 +79,51 @@ func extractPoolNameFromStatefulSetName(stsName, instanceName string) string {
 // Service Management
 // ============================================================================
 
+const (
+	bind9OverrideAnnotations = "designate.openstack.org/bind9-override-annotations"
+	bind9OverrideLabels      = "designate.openstack.org/bind9-override-labels"
+)
+
+func reconcileBind9ServiceMetadata(
+	ctx context.Context, helper *helper.Helper, name types.NamespacedName,
+	desired *service.Service, overrides service.OverrideSpec,
+) error {
+	desired.RemoveAnnotation(bind9OverrideAnnotations)
+	desired.RemoveAnnotation(bind9OverrideLabels)
+	if annotations := desired.GetAnnotations(); len(annotations) > 0 {
+		desired.AddAnnotation(map[string]string{bind9OverrideAnnotations: strings.Join(slices.Sorted(maps.Keys(annotations)), ",")})
+	}
+	if overrides.EmbeddedLabelsAnnotations != nil && len(overrides.Labels) > 0 {
+		desired.AddAnnotation(map[string]string{bind9OverrideLabels: strings.Join(slices.Sorted(maps.Keys(overrides.Labels)), ",")})
+	}
+
+	current := &corev1.Service{}
+	if err := helper.GetClient().Get(ctx, name, current); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if !metav1.IsControlledBy(current, helper.GetBeforeObject()) {
+		return nil
+	}
+	for key := range strings.SplitSeq(current.Annotations[bind9OverrideAnnotations], ",") {
+		if _, configured := desired.GetAnnotations()[key]; key != "" && !configured {
+			desired.RemoveAnnotation(key)
+		}
+	}
+	if current.Annotations[bind9OverrideLabels] == "" {
+		return nil
+	}
+	before := current.DeepCopy()
+	for key := range strings.SplitSeq(current.Annotations[bind9OverrideLabels], ",") {
+		if _, configured := desired.GetLabels()[key]; !configured {
+			delete(current.Labels, key)
+		}
+	}
+	if len(current.Labels) == len(before.Labels) {
+		return nil
+	}
+	return helper.GetClient().Patch(ctx, current, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
+}
+
 // reconcileMultipoolServices creates pool-specific services in multipool mode
 func (r *DesignateBackendbind9Reconciler) reconcileMultipoolServices(
 	ctx context.Context,
@@ -91,7 +139,6 @@ func (r *DesignateBackendbind9Reconciler) reconcileMultipoolServices(
 	expectedServices := make(map[string]bool)
 
 	// Create services for each pool
-	serviceIdx := 0
 	for poolIdx, pool := range multipoolConfig.Pools {
 		for i := 0; i < int(pool.BindReplicas); i++ {
 			// Service name must match the pod name
@@ -107,8 +154,8 @@ func (r *DesignateBackendbind9Reconciler) reconcileMultipoolServices(
 
 			// Get override spec for this service (use empty if not configured)
 			var overrideSpec service.OverrideSpec
-			if serviceIdx < len(instance.Spec.Override.Services) {
-				overrideSpec = instance.Spec.Override.Services[serviceIdx]
+			if i < len(pool.Services) {
+				overrideSpec = pool.Services[i]
 			}
 
 			svc, err := designate.CreateDNSService(
@@ -128,6 +175,10 @@ func (r *DesignateBackendbind9Reconciler) reconcileMultipoolServices(
 				return ctrl.Result{}, err
 			}
 
+			name := types.NamespacedName{Namespace: instance.Namespace, Name: serviceName}
+			if err := reconcileBind9ServiceMetadata(ctx, helper, name, svc, overrideSpec); err != nil {
+				return ctrl.Result{}, fmt.Errorf("reconciling metadata for Service %s: %w", name, err)
+			}
 			ctrlResult, err := svc.CreateOrPatch(ctx, helper)
 			if err != nil {
 				// TEMPORARY: Don't fail on LoadBalancer IP timeout - just log and continue
@@ -138,7 +189,6 @@ func (r *DesignateBackendbind9Reconciler) reconcileMultipoolServices(
 			}
 
 			Log.Info(fmt.Sprintf("Created/updated service %s for pool %s replica %d", serviceName, pool.Name, i))
-			serviceIdx++
 		}
 	}
 

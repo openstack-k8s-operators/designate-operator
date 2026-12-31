@@ -18,12 +18,12 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 
 	"github.com/openstack-k8s-operators/designate-operator/internal/designate"
-	"gopkg.in/yaml.v3"
 	corev1 "k8s.io/api/core/v1"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
@@ -47,26 +47,9 @@ var (
 )
 
 // MultipoolConfigMapValidator validates the designate-multipool-config ConfigMap
-type MultipoolConfigMapValidator struct {
-	decoder *admission.Decoder
-}
+type MultipoolConfigMapValidator struct{}
 
 var multipoollog = logf.Log.WithName("multipool-configmap-webhook")
-
-// PoolConfig represents a pool configuration from the ConfigMap
-type PoolConfig struct {
-	Name         string            `yaml:"name"`
-	Description  string            `yaml:"description,omitempty"`
-	Attributes   map[string]string `yaml:"attributes,omitempty"`
-	BindReplicas int32             `yaml:"bindReplicas"`
-	NSRecords    []NSRecord        `yaml:"nsRecords,omitempty"`
-}
-
-// NSRecord represents a nameserver record
-type NSRecord struct {
-	Hostname string `yaml:"hostname"`
-	Priority int    `yaml:"priority"`
-}
 
 // Handle validates the ConfigMap
 func (v *MultipoolConfigMapValidator) Handle(_ context.Context, req admission.Request) admission.Response {
@@ -78,7 +61,7 @@ func (v *MultipoolConfigMapValidator) Handle(_ context.Context, req admission.Re
 	}
 
 	configMap := &corev1.ConfigMap{}
-	err := (*v.decoder).Decode(req, configMap)
+	err := json.Unmarshal(req.Object.Raw, configMap)
 	if err != nil {
 		return admission.Errored(http.StatusBadRequest, err)
 	}
@@ -96,13 +79,13 @@ func (v *MultipoolConfigMapValidator) Handle(_ context.Context, req admission.Re
 // Note: Pool removal validation (checking for active zones) is handled by the controller
 // This webhook only performs quick structural validation
 func (v *MultipoolConfigMapValidator) validateConfigMap(cm *corev1.ConfigMap) error {
-	poolsYaml, ok := cm.Data["pools"]
+	poolsYaml, ok := cm.Data[designate.MultipoolConfigMapKey]
 	if !ok {
 		return ErrPoolsKeyMissing
 	}
 
-	var pools []PoolConfig
-	if err := yaml.Unmarshal([]byte(poolsYaml), &pools); err != nil {
+	pools, err := designate.ParsePoolConfigs(poolsYaml)
+	if err != nil {
 		return fmt.Errorf("failed to parse pools YAML: %w", err)
 	}
 
@@ -110,7 +93,7 @@ func (v *MultipoolConfigMapValidator) validateConfigMap(cm *corev1.ConfigMap) er
 }
 
 // validatePools validates the pool configuration
-func validatePools(pools []PoolConfig) error {
+func validatePools(pools []designate.PoolConfig) error {
 	if len(pools) == 0 {
 		return ErrNoPoolsDefined
 	}
@@ -155,11 +138,5 @@ func validatePools(pools []PoolConfig) error {
 		return ErrDefaultPoolMissing
 	}
 
-	return nil
-}
-
-// InjectDecoder injects the decoder
-func (v *MultipoolConfigMapValidator) InjectDecoder(d *admission.Decoder) error {
-	v.decoder = d
 	return nil
 }

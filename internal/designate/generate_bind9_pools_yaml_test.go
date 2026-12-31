@@ -17,14 +17,66 @@ limitations under the License.
 package designate
 
 import (
-	"gopkg.in/yaml.v3"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
 	"text/template"
 
 	designatev1 "github.com/openstack-k8s-operators/designate-operator/api/v1beta1"
+	"github.com/openstack-k8s-operators/lib-common/modules/common/service"
+	"gopkg.in/yaml.v3"
+	corev1 "k8s.io/api/core/v1"
 )
+
+func TestParsePoolServiceOverrides(t *testing.T) {
+	pools, err := ParsePoolConfigs(`- name: default
+  loadBalancerIPs: [192.0.2.1, "2001:db8::2"]
+- name: custom
+  services:
+    - metadata:
+        annotations:
+          metallb.universe.tf/address-pool: custom
+      spec:
+        type: LoadBalancer`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pools) != 2 || len(pools[0].Services) != 2 || len(pools[1].Services) != 1 {
+		t.Fatalf("unexpected services: %+v", pools)
+	}
+	for index, ip := range []string{"192.0.2.1", "2001:db8::2"} {
+		override := pools[0].Services[index]
+		if override.Spec == nil || override.Spec.Type != corev1.ServiceTypeLoadBalancer ||
+			override.EmbeddedLabelsAnnotations == nil || override.Annotations[service.MetalLBLoadBalancerIPs] != ip ||
+			override.Annotations[service.MetalLBAddressPoolAnnotation] != "designateext" ||
+			override.Annotations[service.MetalLBAllowSharedIPAnnotation] != "designateext" {
+			t.Errorf("unexpected override for %s: %+v", ip, override)
+		}
+	}
+	custom := pools[1].Services[0]
+	if custom.EmbeddedLabelsAnnotations == nil || len(custom.Annotations) != 1 || custom.Annotations[service.MetalLBAddressPoolAnnotation] != "custom" {
+		t.Errorf("unexpected custom annotations: %+v", custom)
+	}
+}
+
+func TestParseInvalidPoolServices(t *testing.T) {
+	for _, test := range []struct {
+		data string
+		want error
+	}{
+		{"loadBalancerIPs: [192.0.2.1]\n  services: [{}]", errConflictingServices},
+		{"loadBalancerIPs: []\n  services: []", errConflictingServices},
+		{"loadBalancerIPs: [192.0.2.1, bad]", errInvalidLoadBalancerIP},
+		{"loadBalancerIPs: ['fe80::1%eth0']", errInvalidLoadBalancerIP},
+		{"loadBalancerIPs: ['']", errInvalidLoadBalancerIP},
+	} {
+		_, err := ParsePoolConfigs("- name: default\n  " + test.data)
+		if !errors.Is(err, test.want) {
+			t.Errorf("%s: got %v, want %v", test.data, err, test.want)
+		}
+	}
+}
 
 func TestValidateMultipoolConfig(t *testing.T) {
 	tests := []struct {

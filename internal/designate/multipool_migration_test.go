@@ -18,11 +18,12 @@ package designate
 
 import (
 	"errors"
+	"reflect"
 	"testing"
 
-	"gopkg.in/yaml.v3"
-
 	designatev1 "github.com/openstack-k8s-operators/designate-operator/api/v1beta1"
+	"github.com/openstack-k8s-operators/lib-common/modules/common/service"
+	"sigs.k8s.io/yaml"
 )
 
 func TestGenerateMultipoolConfigData(t *testing.T) {
@@ -31,7 +32,11 @@ func TestGenerateMultipoolConfigData(t *testing.T) {
 		{Hostname: "ns2.example.org.", Priority: 2},
 	}
 
-	data, err := GenerateMultipoolConfigData(3, nsRecords, "")
+	services := []service.OverrideSpec{{}, {
+		EmbeddedLabelsAnnotations: &service.EmbeddedLabelsAnnotations{Annotations: map[string]string{"example.org/pool": "public"}},
+		Spec:                      &service.OverrideServiceSpec{Type: "LoadBalancer", ExternalTrafficPolicy: "Local"},
+	}}
+	data, err := GenerateMultipoolConfigData(3, nsRecords, services, "")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -45,6 +50,9 @@ func TestGenerateMultipoolConfigData(t *testing.T) {
 	}
 
 	pool := pools[0]
+	if !reflect.DeepEqual(pool.Services, services) {
+		t.Errorf("service override lost during translation: %s", data)
+	}
 	if pool.Name != DefaultPoolName {
 		t.Errorf("expected pool name %q, got %q", DefaultPoolName, pool.Name)
 	}
@@ -97,7 +105,7 @@ func TestGenerateMultipoolConfigDataErrors(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := GenerateMultipoolConfigData(tt.replicas, tt.nsRecords, tt.azAwareMode)
+			_, err := GenerateMultipoolConfigData(tt.replicas, tt.nsRecords, nil, tt.azAwareMode)
 			if !errors.Is(err, tt.wantErr) {
 				t.Fatalf("expected error %v, got %v", tt.wantErr, err)
 			}
