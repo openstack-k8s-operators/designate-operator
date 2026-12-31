@@ -23,15 +23,16 @@ import (
 	"github.com/google/uuid"
 	. "github.com/onsi/ginkgo/v2" //revive:disable:dot-imports
 	. "github.com/onsi/gomega"    //revive:disable:dot-imports
-	"gopkg.in/yaml.v3"
 	corev1 "k8s.io/api/core/v1"
 	k8s_errors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/yaml"
 
 	designatev1 "github.com/openstack-k8s-operators/designate-operator/api/v1beta1"
 	"github.com/openstack-k8s-operators/designate-operator/internal/designate"
 	"github.com/openstack-k8s-operators/lib-common/modules/common/condition"
+	"github.com/openstack-k8s-operators/lib-common/modules/common/service"
 )
 
 var _ = Describe("Designate multipool ConfigMap migration", func() {
@@ -51,6 +52,12 @@ var _ = Describe("Designate multipool ConfigMap migration", func() {
 
 	It("creates the multipool ConfigMap from the CRD-based configuration", func() {
 		spec := GetDefaultDesignateSpec(2, 1, 0)
+		backend := spec["designateBackendbind9"].(designatev1.DesignateBackendbind9Spec)
+		backend.Override.Services = []service.OverrideSpec{{
+			EmbeddedLabelsAnnotations: &service.EmbeddedLabelsAnnotations{Labels: map[string]string{"pool": "default"}},
+			Spec:                      &service.OverrideServiceSpec{Type: corev1.ServiceTypeLoadBalancer},
+		}}
+		spec["designateBackendbind9"] = backend
 		spec["nsRecords"] = []designatev1.DesignateNSRecord{
 			{Hostname: "ns1.example.org.", Priority: 1},
 			{Hostname: "ns2.example.org.", Priority: 2},
@@ -72,6 +79,7 @@ var _ = Describe("Designate multipool ConfigMap migration", func() {
 			g.Expect(pools[0].Name).To(Equal(designate.DefaultPoolName))
 			g.Expect(pools[0].Description).To(Equal(designate.DefaultPoolDescription))
 			g.Expect(pools[0].BindReplicas).To(Equal(int32(2)))
+			g.Expect(pools[0].Services).To(Equal(backend.Override.Services))
 			g.Expect(pools[0].NSRecords).To(ConsistOf(
 				designatev1.DesignateNSRecord{Hostname: "ns1.example.org.", Priority: 1},
 				designatev1.DesignateNSRecord{Hostname: "ns2.example.org.", Priority: 2},

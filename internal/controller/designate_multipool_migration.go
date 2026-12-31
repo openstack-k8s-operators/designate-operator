@@ -83,7 +83,9 @@ func (r *DesignateReconciler) reconcileMultipoolConfigMap(
 		return fmt.Errorf("cannot translate CRD-based pool configuration: %w", designate.ErrBindReplicasNotSet)
 	}
 
-	poolsData, err := designate.GenerateMultipoolConfigData(*replicas, nsRecords, instance.Spec.AZAwareMode)
+	poolsData, err := designate.GenerateMultipoolConfigData(
+		*replicas, nsRecords, instance.Spec.DesignateBackendbind9.Override.Services, instance.Spec.AZAwareMode,
+	)
 	if err != nil {
 		return fmt.Errorf("failed to translate CRD-based pool configuration to multipool ConfigMap: %w", err)
 	}

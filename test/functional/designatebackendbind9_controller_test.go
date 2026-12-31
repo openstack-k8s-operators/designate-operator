@@ -18,6 +18,7 @@ package functional_test
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/google/uuid"
 	. "github.com/onsi/ginkgo/v2" //revive:disable:dot-imports
@@ -151,6 +152,56 @@ var _ = Describe("DesignateBackendbind9 controller", func() {
 				condition.InputReadyCondition,
 				corev1.ConditionTrue,
 			)
+		})
+
+		It("applies BIND9 Service overrides by pool and replica", func() {
+			config := &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Name: designate.MultipoolConfigMapName, Namespace: namespace},
+				Data: map[string]string{designate.MultipoolConfigMapKey: `- name: default
+  bindReplicas: 2
+  loadBalancerIPs: [192.0.2.80]
+  nsRecords:
+    - hostname: ns1.example.org.
+      priority: 1
+- name: east
+  bindReplicas: 1
+  services:
+    - metadata:
+        labels: {pool: east}
+      spec:
+        type: NodePort
+        externalTrafficPolicy: Local
+  nsRecords:
+    - hostname: ns2.example.org.
+      priority: 1
+`},
+			}
+			Expect(k8sClient.Create(ctx, config)).To(Succeed())
+			DeferCleanup(k8sClient.Delete, ctx, config)
+			DeferCleanup(k8sClient.Delete, ctx, CreateBindIPMap(namespace, map[string]any{"bind_address_0": "172.28.0.31"}))
+			key := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: designate.DesignateBindKeySecret, Namespace: namespace}}
+			Expect(k8sClient.Create(ctx, key)).To(Succeed())
+			DeferCleanup(k8sClient.Delete, ctx, key)
+
+			Eventually(func(g Gomega) {
+				getService := func(name string) *corev1.Service {
+					svc := &corev1.Service{}
+					g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: namespace}, svc)).To(Succeed())
+					return svc
+				}
+				first := getService("designate-backendbind9-0")
+				g.Expect(first.Spec.Type).To(Equal(corev1.ServiceTypeLoadBalancer))
+				g.Expect(first.Annotations).To(HaveKeyWithValue("metallb.universe.tf/address-pool", "designateext"))
+				g.Expect(first.Annotations).To(HaveKeyWithValue("metallb.universe.tf/allow-shared-ip", "designateext"))
+				g.Expect(first.Annotations).To(HaveKeyWithValue("metallb.universe.tf/loadBalancerIPs", "192.0.2.80"))
+				fallback := getService("designate-backendbind9-1")
+				g.Expect(fallback.Annotations).NotTo(HaveKey("metallb.universe.tf/loadBalancerIPs"))
+				g.Expect(fallback.Spec.Type).To(Equal(corev1.ServiceTypeClusterIP))
+				east := getService("designate-backendbind9-pool1-0")
+				g.Expect(east.Labels).To(HaveKeyWithValue("pool", "east"))
+				g.Expect(east.Spec.Type).To(Equal(corev1.ServiceTypeNodePort))
+				g.Expect(east.Spec.ExternalTrafficPolicy).To(Equal(corev1.ServiceExternalTrafficPolicyLocal))
+			}, timeout, interval).Should(Succeed())
 		})
 
 		It("should add predictableip labels to pods", func() {
@@ -335,6 +386,29 @@ var _ = Describe("DesignateBackendbind9 controller", func() {
 			config, err := designate.GetMultipoolConfig(ctx, k8sClient, namespace, "")
 			Expect(err).Should(HaveOccurred())
 			Expect(config).Should(BeNil())
+		})
+
+		It("rejects conflicting Service formats and invalid IPs when reading the ConfigMap", func() {
+			const pool = `- name: default
+  bindReplicas: 1
+  nsRecords:
+    - hostname: ns1.example.org.
+      priority: 1
+  loadBalancerIPs: [192.0.2.80]
+`
+			config := &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Name: multipoolConfigMapName.Name, Namespace: namespace},
+				Data:       map[string]string{"pools": pool + "  services: [{}]"},
+			}
+			Expect(k8sClient.Create(ctx, config)).To(Succeed())
+			DeferCleanup(k8sClient.Delete, ctx, config)
+			_, err := designate.GetMultipoolConfig(ctx, k8sClient, namespace, "")
+			Expect(err).To(MatchError(ContainSubstring("mutually exclusive")))
+
+			config.Data["pools"] = strings.ReplaceAll(pool, "192.0.2.80", "invalid")
+			Expect(k8sClient.Update(ctx, config)).To(Succeed())
+			_, err = designate.GetMultipoolConfig(ctx, k8sClient, namespace, "")
+			Expect(err).To(MatchError(ContainSubstring(`pool "default" loadBalancerIPs[0]`)))
 		})
 
 		It("should maintain stable pool ordering regardless of ConfigMap order", func() {

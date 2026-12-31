@@ -21,6 +21,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path"
 	"sort"
@@ -29,14 +30,18 @@ import (
 	"gopkg.in/yaml.v3"
 
 	designatev1 "github.com/openstack-k8s-operators/designate-operator/api/v1beta1"
+	"github.com/openstack-k8s-operators/lib-common/modules/common/service"
 	"github.com/openstack-k8s-operators/lib-common/modules/common/util"
 	corev1 "k8s.io/api/core/v1"
 	k8s_errors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	k8syaml "sigs.k8s.io/yaml"
 )
 
 var (
+	errConflictingServices   = errors.New("loadBalancerIPs and services are mutually exclusive")
+	errInvalidLoadBalancerIP = errors.New("expected an IPv4 or IPv6 address")
 	// ErrNoPoolsDefined is returned when no pools are defined in multipool configuration
 	ErrNoPoolsDefined = errors.New("at least one pool must be defined")
 	// ErrDuplicatePoolName is returned when duplicate pool names are found
@@ -59,6 +64,7 @@ var (
 )
 
 const (
+	defaultMetalLBPool = "designateext"
 	// MultipoolConfigMapKey is the key in the ConfigMap containing the pools configuration
 	MultipoolConfigMapKey = "pools"
 	// bindAddressKeyTemplate is the template for bind address keys in ConfigMaps
@@ -129,13 +135,15 @@ type CatalogZone struct {
 
 // PoolConfig defines configuration for a single pool from the multipool ConfigMap
 type PoolConfig struct {
-	Name             string                          `yaml:"name"`
-	Description      string                          `yaml:"description,omitempty"`
-	Attributes       map[string]string               `yaml:"attributes,omitempty"`
-	BindReplicas     int32                           `yaml:"bindReplicas"`
-	NSRecords        []designatev1.DesignateNSRecord `yaml:"nsRecords,omitempty"`
-	View             string                          `yaml:"view,omitempty"`
-	AvailabilityZone *string                         `yaml:"availabilityZone,omitempty"`
+	Name             string                          `json:"name"`
+	Description      string                          `json:"description,omitempty"`
+	Attributes       map[string]string               `json:"attributes,omitempty"`
+	BindReplicas     int32                           `json:"bindReplicas"`
+	LoadBalancerIPs  []string                        `json:"loadBalancerIPs,omitempty"`
+	Services         []service.OverrideSpec          `json:"services,omitempty"`
+	NSRecords        []designatev1.DesignateNSRecord `json:"nsRecords,omitempty"`
+	View             string                          `json:"view,omitempty"`
+	AvailabilityZone *string                         `json:"availabilityZone,omitempty"`
 }
 
 // MultipoolConfig defines the complete multipool configuration
@@ -166,8 +174,8 @@ func GetMultipoolConfig(ctx context.Context, k8sClient client.Client, namespace 
 		return nil, fmt.Errorf("%w: %s/%s", ErrMultipoolConfigKeyMissing, MultipoolConfigMapName, MultipoolConfigMapKey)
 	}
 
-	var pools []PoolConfig
-	if err := yaml.Unmarshal([]byte(poolsYaml), &pools); err != nil {
+	pools, err := ParsePoolConfigs(poolsYaml)
+	if err != nil {
 		return nil, fmt.Errorf("failed to parse multipool config: %w", err)
 	}
 
@@ -183,6 +191,40 @@ func GetMultipoolConfig(ctx context.Context, k8sClient client.Client, namespace 
 	}
 
 	return config, nil
+}
+
+// ParsePoolConfigs decodes the ConfigMap and expands IP lists into Service overrides.
+func ParsePoolConfigs(data string) ([]PoolConfig, error) {
+	var pools []PoolConfig
+	if err := k8syaml.Unmarshal([]byte(data), &pools); err != nil {
+		return nil, err
+	}
+	for index := range pools {
+		pool := &pools[index]
+		if pool.LoadBalancerIPs == nil {
+			continue
+		}
+		if pool.Services != nil {
+			return nil, fmt.Errorf("pool %q: %w", pool.Name, errConflictingServices)
+		}
+		for replica, ip := range pool.LoadBalancerIPs {
+			if addr, err := netip.ParseAddr(ip); err != nil || addr.Zone() != "" {
+				return nil, fmt.Errorf("pool %q loadBalancerIPs[%d] %q: %w", pool.Name, replica, ip, errInvalidLoadBalancerIP)
+			}
+			pool.Services = append(pool.Services, service.OverrideSpec{
+				EmbeddedLabelsAnnotations: &service.EmbeddedLabelsAnnotations{
+					Annotations: map[string]string{
+						service.MetalLBAddressPoolAnnotation:   defaultMetalLBPool,
+						service.MetalLBAllowSharedIPAnnotation: defaultMetalLBPool,
+						service.MetalLBLoadBalancerIPs:         ip,
+					},
+				},
+				Spec: &service.OverrideServiceSpec{Type: corev1.ServiceTypeLoadBalancer},
+			})
+		}
+		pool.LoadBalancerIPs = nil
+	}
+	return pools, nil
 }
 
 // validateMultipoolConfig validates the multipool configuration
